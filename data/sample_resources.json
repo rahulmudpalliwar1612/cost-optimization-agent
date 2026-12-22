@@ -1,0 +1,79 @@
+{
+  "generated_at": "2026-12-22T08:00:00Z",
+  "source": "sample",
+  "findings": [
+    {
+      "finding_id": "CTA-001",
+      "date_detected": "2026-12-20",
+      "source": "AWS",
+      "team_owner": "Platform",
+      "resource_id_model": "i-0demo12345",
+      "description": "EC2 instance idle: average CPU < 5% over 7 days",
+      "category": "Idle Resource",
+      "recommended_action": "stop/terminate",
+      "current_monthly_cost": 85.00,
+      "est_daily_savings": 2.80,
+      "est_monthly_savings": 85.00,
+      "email_alert_sent": "No",
+      "approval_status": "Pending Approval",
+      "execution_status": "Not Started"
+    },
+    {
+      "finding_id": "CTA-002",
+      "date_detected": "2026-12-20",
+      "source": "AWS",
+      "team_owner": "Backend",
+      "resource_id_model": "vol-0demo98765",
+      "description": "EBS volume unattached for 14+ days",
+      "category": "Unattached Storage",
+      "recommended_action": "snapshot+delete",
+      "current_monthly_cost": 20.00,
+      "est_daily_savings": 0.67,
+      "est_monthly_savings": 20.00,
+      "email_alert_sent": "No",
+      "approval_status": "Pending Approval",
+      "execution_status": "Not Started"
+    },
+    {
+      "finding_id": "CTA-003",
+      "date_detected": "2026-12-20",
+      "source": "LiteLLM",
+      "team_owner": "Data",
+      "resource_id_model": "gpt-4-demo",
+      "description": "AI Spend Spike: LiteLLM token usage above threshold (optional/example row only)",
+      "category": "AI Spend Spike (optional)",
+      "recommended_action": "cache+cap",
+      "current_monthly_cost": 120.00,
+      "est_daily_savings": 4.00,
+      "est_monthly_savings": 120.00,
+      "email_alert_sent": "No",
+      "approval_status": "Pending Approval",
+      "execution_status": "Not Started"
+    },
+    {
+      "finding_id": "CTA-004",
+      "date_detected": "2026-12-20",
+      "source": "AWS",
+      "team_owner": "Data",
+      "resource_id_model": "db-demo-free",
+      "description": "RDS instance underutilized: connections < 10% over 7 days",
+      "category": "Underutilized Resource",
+      "recommended_action": "downsize",
+      "current_monthly_cost": 150.00,
+      "est_daily_savings": 5.00,
+      "est_monthly_savings": 150.00,
+      "email_alert_sent": "No",
+      "approval_status": "Pending Approval",
+      "execution_status": "Not Started"
+    }
+  ],
+  "total": {
+    "current_monthly_cost": 375.00,
+    "est_daily_savings": 12.47,
+    "est_monthly_savings": 375.00
+  },
+  "notes": [
+    "LiteLLM row (CTA-003) is optional/example only per team decision; not a live data source.",
+    "Can be excluded via INCLUDE_LITELLM_ROW=false env flag."
+  ]
+}

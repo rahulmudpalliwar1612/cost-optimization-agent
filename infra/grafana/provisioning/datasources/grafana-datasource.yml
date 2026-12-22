@@ -1,0 +1,15 @@
+datasources:
+  - name: PostgreSQL
+    type: postgres
+    access: proxy
+    url: cta-postgres:5432
+    user: cta
+    password: cta_password
+    database: cta_db
+    isDefault: true
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+    secureJsonData:
+      password: cta_password

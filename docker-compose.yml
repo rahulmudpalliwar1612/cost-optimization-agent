@@ -1,0 +1,39 @@
+services:
+  cta-postgres:
+    image: postgres:16
+    container_name: cta-postgres
+    environment:
+      POSTGRES_USER: cta
+      POSTGRES_PASSWORD: cta_password
+      POSTGRES_DB: cta_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cta -d cta_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  cta-mailpit:
+    image: axllent/mailpit
+    container_name: cta-mailpit
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+
+  cta-grafana:
+    image: grafana/grafana:latest
+    container_name: cta-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+
+volumes:
+  pgdata:
