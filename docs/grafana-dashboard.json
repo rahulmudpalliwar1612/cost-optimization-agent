@@ -9,11 +9,11 @@
     "slug": "cost-tracking-agent-e28094-overview",
     "url": "/d/cta-final/cost-tracking-agent-e28094-overview",
     "expires": "0001-01-01T00:00:00Z",
-    "created": "2026-12-22T13:07:02Z",
-    "updated": "2026-12-22T13:07:02Z",
+    "created": "2026-12-23T06:20:23Z",
+    "updated": "2026-12-23T10:03:44Z",
     "updatedBy": "admin",
     "createdBy": "admin",
-    "version": 1,
+    "version": 4,
     "hasAcl": false,
     "isFolder": false,
     "apiVersion": "v0alpha1",
@@ -32,48 +32,418 @@
     }
   },
   "dashboard": {
-    "id": 655268103094272,
+    "id": 915299776778240,
     "panels": [
       {
         "datasource": {
           "type": "postgres",
           "uid": "fg81mh2jwwohsc"
         },
+        "fieldConfig": {
+          "defaults": {
+            "colorMode": "value",
+            "decimals": 0,
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "textMode": "auto",
+            "unit": "short"
+          },
+          "overrides": []
+        },
         "gridPos": {
-          "h": 6,
-          "w": 12,
+          "h": 4,
+          "w": 4,
           "x": 0,
           "y": 0
+        },
+        "options": {
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto",
+          "orientation": "auto",
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "textMode": "auto"
         },
         "targets": [
           {
             "format": "table",
-            "rawSql": "SELECT COUNT(*) AS idle_count FROM findings WHERE category = 'Idle Resource'",
+            "instant": true,
+            "range": false,
+            "rawSql": "SELECT COUNT(*) AS value FROM findings",
             "refId": "A"
           }
         ],
-        "title": "Idle Resources Count",
-        "type": "table"
+        "title": "Total Findings",
+        "type": "stat"
       },
       {
         "datasource": {
           "type": "postgres",
           "uid": "fg81mh2jwwohsc"
         },
+        "fieldConfig": {
+          "defaults": {
+            "colorMode": "value",
+            "decimals": 2,
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "textMode": "auto",
+            "unit": "currencyUSD"
+          },
+          "overrides": []
+        },
         "gridPos": {
-          "h": 6,
-          "w": 12,
-          "x": 12,
+          "h": 4,
+          "w": 4,
+          "x": 4,
           "y": 0
+        },
+        "options": {
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto",
+          "orientation": "auto",
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "textMode": "auto"
         },
         "targets": [
           {
             "format": "table",
-            "rawSql": "SELECT SUM(est_monthly_savings) AS total_monthly_savings FROM findings",
+            "instant": true,
+            "range": false,
+            "rawSql": "SELECT SUM(current_monthly_cost) AS value FROM findings",
+            "refId": "A"
+          }
+        ],
+        "title": "Current Monthly Cost ($)",
+        "type": "stat"
+      },
+      {
+        "datasource": {
+          "type": "postgres",
+          "uid": "fg81mh2jwwohsc"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "colorMode": "value",
+            "decimals": 2,
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "textMode": "auto",
+            "unit": "currencyUSD"
+          },
+          "overrides": []
+        },
+        "gridPos": {
+          "h": 4,
+          "w": 4,
+          "x": 8,
+          "y": 0
+        },
+        "options": {
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto",
+          "orientation": "auto",
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "textMode": "auto"
+        },
+        "targets": [
+          {
+            "format": "table",
+            "instant": true,
+            "range": false,
+            "rawSql": "SELECT SUM(est_daily_savings) AS value FROM findings",
+            "refId": "A"
+          }
+        ],
+        "title": "Est. Daily Savings ($)",
+        "type": "stat"
+      },
+      {
+        "datasource": {
+          "type": "postgres",
+          "uid": "fg81mh2jwwohsc"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "colorMode": "value",
+            "decimals": 2,
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "textMode": "auto",
+            "unit": "currencyUSD"
+          },
+          "overrides": []
+        },
+        "gridPos": {
+          "h": 4,
+          "w": 4,
+          "x": 12,
+          "y": 0
+        },
+        "options": {
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto",
+          "orientation": "auto",
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "textMode": "auto"
+        },
+        "targets": [
+          {
+            "format": "table",
+            "instant": true,
+            "range": false,
+            "rawSql": "SELECT SUM(est_monthly_savings) AS value FROM findings",
             "refId": "A"
           }
         ],
         "title": "Est. Monthly Savings ($)",
+        "type": "stat"
+      },
+      {
+        "datasource": {
+          "type": "postgres",
+          "uid": "fg81mh2jwwohsc"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "colorMode": "value",
+            "decimals": 0,
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "textMode": "auto",
+            "unit": "short"
+          },
+          "overrides": []
+        },
+        "gridPos": {
+          "h": 4,
+          "w": 4,
+          "x": 16,
+          "y": 0
+        },
+        "options": {
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto",
+          "orientation": "auto",
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "textMode": "auto"
+        },
+        "targets": [
+          {
+            "format": "table",
+            "instant": true,
+            "range": false,
+            "rawSql": "SELECT COUNT(*) AS value FROM findings WHERE approval_status = 'Approved'",
+            "refId": "A"
+          }
+        ],
+        "title": "Approved",
+        "type": "stat"
+      },
+      {
+        "datasource": {
+          "type": "postgres",
+          "uid": "fg81mh2jwwohsc"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "colorMode": "value",
+            "decimals": 0,
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "textMode": "auto",
+            "unit": "short"
+          },
+          "overrides": []
+        },
+        "gridPos": {
+          "h": 4,
+          "w": 4,
+          "x": 20,
+          "y": 0
+        },
+        "options": {
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto",
+          "orientation": "auto",
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "textMode": "auto"
+        },
+        "targets": [
+          {
+            "format": "table",
+            "instant": true,
+            "range": false,
+            "rawSql": "SELECT COUNT(*) AS value FROM findings WHERE approval_status = 'Pending Approval'",
+            "refId": "A"
+          }
+        ],
+        "title": "Pending",
+        "type": "stat"
+      },
+      {
+        "datasource": {
+          "type": "postgres",
+          "uid": "fg81mh2jwwohsc"
+        },
+        "fieldConfig": {
+          "defaults": {},
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "current_monthly_cost"
+              },
+              "properties": [
+                {
+                  "id": "unit",
+                  "value": "currencyUSD"
+                },
+                {
+                  "id": "decimals",
+                  "value": 2
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "est_daily_savings"
+              },
+              "properties": [
+                {
+                  "id": "unit",
+                  "value": "currencyUSD"
+                },
+                {
+                  "id": "decimals",
+                  "value": 2
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "est_monthly_savings"
+              },
+              "properties": [
+                {
+                  "id": "unit",
+                  "value": "currencyUSD"
+                },
+                {
+                  "id": "decimals",
+                  "value": 2
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "description"
+              },
+              "properties": [
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "text"
+                  }
+                },
+                {
+                  "id": "displayName",
+                  "value": "Description"
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "recommended_action"
+              },
+              "properties": [
+                {
+                  "id": "displayName",
+                  "value": "Recommended Action"
+                }
+              ]
+            }
+          ]
+        },
+        "gridPos": {
+          "h": 16,
+          "w": 24,
+          "x": 0,
+          "y": 4
+        },
+        "options": {
+          "cellHeight": "sm",
+          "footer": {
+            "countRows": false,
+            "fields": ""
+          },
+          "showHeader": true,
+          "sortBy": [
+            {
+              "desc": false,
+              "displayName": "Finding ID"
+            }
+          ]
+        },
+        "targets": [
+          {
+            "format": "table",
+            "rawSql": "SELECT\n               finding_id,\n               date_detected,\n               source,\n               team_owner,\n               resource_id_model,\n               description,\n               category,\n               recommended_action,\n               current_monthly_cost,\n               est_daily_savings,\n               est_monthly_savings,\n               email_alert_sent,\n               approval_status,\n               execution_status\n               FROM findings\n               ORDER BY finding_id",
+            "refId": "A"
+          }
+        ],
+        "title": "Detailed Findings",
         "type": "table"
       },
       {
@@ -81,47 +451,94 @@
           "type": "postgres",
           "uid": "fg81mh2jwwohsc"
         },
+        "fieldConfig": {
+          "defaults": {
+            "custom": {
+              "barRadius": 0,
+              "fillOpacity": 80,
+              "lineWidth": 1,
+              "showPoints": "never",
+              "spanNulls": false
+            },
+            "decimals": 2,
+            "unit": "currencyUSD"
+          },
+          "overrides": []
+        },
         "gridPos": {
           "h": 8,
-          "w": 24,
+          "w": 12,
           "x": 0,
-          "y": 6
+          "y": 20
+        },
+        "options": {
+          "displayMode": "list",
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "showLegend": true
+          },
+          "tooltip": {
+            "mode": "single",
+            "sort": "none"
+          }
         },
         "targets": [
           {
             "format": "table",
-            "rawSql": "SELECT category AS metric, COUNT(*) AS value FROM findings GROUP BY category",
+            "rawSql": "SELECT category AS metric, SUM(est_monthly_savings) AS value FROM findings GROUP BY category ORDER BY category",
+            "refId": "A"
+          }
+        ],
+        "title": "Est. Monthly Savings by Category ($)",
+        "type": "barchart"
+      },
+      {
+        "datasource": {
+          "type": "postgres",
+          "uid": "fg81mh2jwwohsc"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "custom": {
+              "barRadius": 0,
+              "fillOpacity": 80,
+              "lineWidth": 1,
+              "showPoints": "never",
+              "spanNulls": false
+            },
+            "decimals": 0,
+            "unit": "short"
+          },
+          "overrides": []
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 12,
+          "x": 12,
+          "y": 20
+        },
+        "options": {
+          "displayMode": "list",
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "showLegend": true
+          },
+          "tooltip": {
+            "mode": "single",
+            "sort": "none"
+          }
+        },
+        "targets": [
+          {
+            "format": "table",
+            "rawSql": "SELECT category AS metric, COUNT(*) AS value FROM findings GROUP BY category ORDER BY category",
             "refId": "A"
           }
         ],
         "title": "Findings by Category",
-        "type": "table"
-      },
-      {
-        "datasource": {
-          "type": "postgres",
-          "uid": "fg81mh2jwwohsc"
-        },
-        "gridPos": {
-          "h": 6,
-          "w": 24,
-          "x": 0,
-          "y": 14
-        },
-        "targets": [
-          {
-            "format": "table",
-            "rawSql": "SELECT COUNT(*) AS approved FROM findings WHERE approval_status = 'Approved'",
-            "refId": "A"
-          },
-          {
-            "format": "table",
-            "rawSql": "SELECT COUNT(*) AS pending FROM findings WHERE approval_status = 'Pending Approval'",
-            "refId": "B"
-          }
-        ],
-        "title": "Approved vs Pending",
-        "type": "table"
+        "type": "barchart"
       }
     ],
     "refresh": "30s",
@@ -132,6 +549,6 @@
     "timezone": "browser",
     "title": "Cost Tracking Agent \u2014 Overview",
     "uid": "cta-final",
-    "version": 1
+    "version": 4
   }
 }

@@ -200,6 +200,19 @@ ACTION: Clean slate — stopped Grafana, deleted /var/lib/grafana/grafana.db (SQ
 NEW DASHBOARD URL: http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-final
 NOTE: Clean Grafana DB = no stale datasources/dashboards. If browser still errors, try private window / hard refresh.
 
+PHASE 6 (continued) — Grafana round 3:
+  Updated datasource via PUT: database in BOTH top-level AND jsonData, secureJsonData password set, isDefault=True, readOnly=False
+  Dashboard cta-final recreated (v1) with 4 table panels referencing fg81mh2jwwohsc
+  API query verified: [[3]]
+  Browser error persists → likely browser-side caching of datasource config. Suggest private window.
+
+APPROVE REDIRECT FIX:
+  Issue: GET /approve/{finding_id} returned RedirectResponse(url="/") → user sent to run-agent UI instead of seeing approval result
+  Fix: Changed to return HTMLResponse with confirmation page (✅ Finding Approved, finding ID, approver, status, back-to-home link)
+  File: agent/app.py line ~471
+  Verified: curl /approve/CTA-001?approver=test-user returns 200 with confirmation HTML
+  Server restarted (bgp_2a191819b001hZ9GWckR0IUTpl)
+
 ------------------------------------------------------------
 PHASE 7 — Containerization (Docker)
 ------------------------------------------------------------
@@ -245,3 +258,85 @@ Phase 12 — Demo + presentation — NOT started
 ================================================================================
 END OF TRACKING LOG
 ================================================================================
+
+================================================================================
+SESSION UPDATE — 2026-12-23 (5 pending requests) — COMPLETED
+================================================================================
+User requests addressed:
+1. Enhanced cta-final Grafana dashboard: 6 stat panels (Total Findings, Current
+   Monthly Cost, Est. Daily Savings, Est. Monthly Savings, Approved, Pending),
+   a detailed Findings table with all 14 columns + Action (per-row Approve data
+   links), and 2 bar charts (Est. Monthly Savings by Category, Findings by
+   Category). Total 9 panels. Verified via /api/ds/query (3 findings, 255
+   monthly savings, 8.47 daily, 0 approved / 3 pending). JSON saved to
+   docs/grafana-dashboard.json and rebuilt by scripts/setup_grafana.py
+   (DS_UID corrected to fg81mh2jwwohsc).
+2. Detailed findings panel: all 14 columns (Finding ID through Execution Status)
+   plus Action column with clickable /approve/{id} data links.
+3. Homepage: removed duplicate Run Agent link+button; now a single inline form
+   button. /approve confirmation page
+
+================================================================================
+SESSION UPDATE — 2026-12-23 (beautiful multi-page website) — COMPLETED
+================================================================================
+Built a professional multi-page site (no low-quality inline HTML):
+- agent/static/style.css (new, ~11KB): shared design system — CSS variables,
+  gradient sticky navbar, hero, KPI cards, data tables, status badges, alerts,
+  steps, confirm card, footer, responsive breakpoints.
+- agent/app.py routes rewritten:
+  * GET /            -> dashboard: hero, 6 KPI cards (total findings, current
+                       monthly cost, est. monthly/daily savings, approved,
+                       pending), recent-findings table (8), and 3 info cards
+                       (Run Agent, Reports & Inbox, How it works). Live data
+                       from Postgres via _fetch_kpis/_fetch_findings.
+  * GET /findings    -> full findings table: all 14 data columns + Action with
+                       per-row Approve links; KPI strip; empty state.
+  * GET  /run-agent  -> run page: hero with Run button, "what happens" steps,
+                       latest status; success/error alerts via query params.
+  * POST /run-agent  -> runs graph, 303-redirects to /run-agent?status=success
+                       &count=N (or error).
+  * GET  /approve/{id} -> styled confirmation card with finding details, status
+                       badges, and Run Agent Again / View Findings actions;
+                       handles unknown IDs gracefully.
+- Shared _render_page() layout (navbar + footer) and helpers (_money,
+  _badge, _approval_badge, _execution_badge, _finding_row, _fetch_kpis,
+  _fetch_findings). Static mounted at /static.
+Verified: all routes return 200 (/, /findings, /run-agent,
+/static/style.css, /approve/CTA-001); POST /run-agent -> success alert with
+count; /approve/CTA-004 -> DB shows Approved/Ready to Execute; no server errors.
+Server restarted (bgp_2a1c284fe001TX6o5kRl7Jmb9a).
+
+================================================================================
+SESSION UPDATE — 2026-12-23 (user requests 1-4) — COMPLETED
+================================================================================
+1. Grafana dashboard:
+   - Renamed panel "Detailed Findings (all 14 columns + Action)" -> "Detailed Findings".
+   - Removed Action/approve column from the Grafana table (no 'Approve' data link).
+   - 14 clean data columns kept; currency columns formatted as USD. Rebuilt via
+     scripts/setup_grafana.py; JSON saved to docs/grafana-dashboard.json (9 panels).
+
+2. Approve link from mail -> redirect to main page:
+   - GET /approve/{id} now 303-redirects to /?approved={id} on success.
+   - home() accepts approved/error/fid params and renders a success or error alert.
+   - Unknown finding -> 303-redirects to /?error=not_found&fid={id}.
+   - Verified: /approve/CTA-001 -> Location /?approved=CTA-001; home alert shows
+     "CTA-001 approved ... Ready to Execute".
+
+3. Email: crisp summary + Excel attachment:
+   - _send_email rewritten: MIMEMultipart("mixed") with HTML body + XLSX attachment
+     (Cost_Tracking_Findings_YYYY-MM-DD.xlsx) from EXCEL_PATH.
+   - Body has crisp executive summary (count, per-resource savings, total bolded,
+     action bullets, "refer to attachment") and a limited table: Finding ID, Date
+     Detected, Source, Team / Owner, Recommended Action, Est. Monthly Savings ($),
+     Approval Status, Action (+ TOTAL row).
+   - LLM summary no longer used for body; consistent professional format generated
+     from findings data. Verified via Mailpit: attachment present (5.7KB), body clean.
+
+4. Main page:
+   - Deduped Grafana links: single "Open Grafana Dashboard" CTA in hero row;
+     removed duplicate from Reports card (Mailpit only there now).
+   - Navbar shared across Home / Findings / Run Agent / Approve pages with footer.
+   - Verified: / returns 200 with one Grafana CTA; /findings shows all 8 mail
+     columns; no server errors.
+
+Server running (bgp_2a1c284fe001TX6o5kRl7Jmb9a).

@@ -1,11 +1,11 @@
-"""Create fresh PostgreSQL datasource and dashboard on clean Grafana."""
+"""Update datasource with database in jsonData and secureJsonData, then recreate dashboard."""
 import json
-import os
 import urllib.request
 import urllib.error
 
 GRAFANA_URL = "http://localhost:3000"
 AUTH = b"YWRtaW46YWRtaW4="
+DS_UID = "fg81mh2jwwohsc"
 
 
 def grafana_request(method, path, data=None):
@@ -23,14 +23,15 @@ def grafana_request(method, path, data=None):
         return None
 
 
-# 1. Create datasource
-print("=== Creating datasource ===")
-ds = {
+# Update datasource with database in jsonData
+print("=== Updating datasource ===")
+ds_data = {
     "name": "PostgreSQL",
     "type": "postgres",
     "access": "proxy",
     "url": "cta-postgres:5432",
     "user": "cta",
+    "password": "cta_password",
     "database": "cta_db",
     "basicAuth": False,
     "isDefault": True,
@@ -38,44 +39,31 @@ ds = {
         "sslmode": "disable",
         "postgresVersion": 1600,
         "timescaledb": False,
+        "database": "cta_db",
     },
     "secureJsonData": {
         "password": "cta_password",
     },
 }
-result = grafana_request("POST", "/api/datasources", ds)
-print("Datasource:", result.get("message") if result else "None")
-DS_UID = result["datasource"]["uid"] if result and "datasource" in result else None
-print(f"DS UID: {DS_UID}")
 
-if not DS_UID:
-    print("Failed to create datasource")
-    exit(1)
+result = grafana_request("PUT", f"/api/datasources/uid/{DS_UID}", ds_data)
+print("PUT result:", "OK" if result else "FAILED")
 
-# 2. Verify datasource
+# Verify
 print("\n=== Verify datasource ===")
 datasources = grafana_request("GET", "/api/datasources")
 if datasources:
     for ds in datasources:
-        print(f"  id={ds['id']} uid={ds['uid']} name={ds['name']} database={ds.get('database')} readOnly={ds.get('readOnly')} isDefault={ds.get('isDefault')}")
+        print(f"id={ds['id']} uid={ds['uid']} name={ds['name']}")
+        print(f"  database: {ds.get('database')}")
+        print(f"  jsonData: {ds.get('jsonData')}")
+        print(f"  isDefault: {ds.get('isDefault')}")
+        print(f"  readOnly: {ds.get('readOnly')}")
 
-# 3. Test query
-print("\n=== Test query ===")
-result = grafana_request("POST", "/api/ds/query",
-                       {"queries": [{"refId": "A",
-                                    "datasource": {"type": "postgres", "uid": DS_UID},
-                                    "rawSql": "SELECT COUNT(*) AS total FROM findings",
-                                    "format": "table"}]})
-if result and "results" in result:
-    frames = result["results"].get("A", {}).get("frames", [])
-    for frame in frames:
-        data = frame.get("data", {}).get("values", [])
-        print(f"  Query result: {data}")
-else:
-    print(f"  ERROR: {result}")
+# Delete and recreate dashboard
+print("\n=== Recreating dashboard ===")
+grafana_request("DELETE", "/api/dashboards/uid/cta-final")
 
-# 4. Create dashboard
-print("\n=== Creating dashboard ===")
 dashboard = {
     "dashboard": {
         "id": None,
@@ -150,14 +138,19 @@ dashboard = {
 result = grafana_request("POST", "/api/dashboards/db", dashboard)
 print("Dashboard:", result.get("status") if result else "None")
 
-# 5. Save dashboard JSON
-print("\n=== Saving dashboard JSON ===")
-dash = grafana_request("GET", "/api/dashboards/uid/cta-final")
-if dash:
-    outdir = os.path.join(os.path.dirname(__file__), "..", "docs")
-    outdir = os.path.abspath(outdir)
-    with open(os.path.join(outdir, "grafana-dashboard.json"), "w") as f:
-        json.dump(dash, f, indent=2)
-    print("Saved to docs/grafana-dashboard.json")
+# Test query
+print("\n=== Test query ===")
+result = grafana_request("POST", "/api/ds/query",
+                       {"queries": [{"refId": "A",
+                                    "datasource": {"type": "postgres", "uid": DS_UID},
+                                    "rawSql": "SELECT COUNT(*) AS total FROM findings",
+                                    "format": "table"}]})
+if result and "results" in result:
+    frames = result["results"].get("A", {}).get("frames", [])
+    for frame in frames:
+        data = frame.get("data", {}).get("values", [])
+        print(f"  Query result: {data}")
+else:
+    print(f"  ERROR: {result}")
 
-print(f"\nDashboard URL: http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-final")
+print(f"\nURL: http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-final")
