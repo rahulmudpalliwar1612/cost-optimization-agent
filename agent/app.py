@@ -12,8 +12,8 @@ from pathlib import Path
 import psycopg2
 import openpyxl
 from openpyxl.styles import Font, Alignment
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, Request, Form
+from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.graph import StateGraph, END
 from langchain_ollama import ChatOllama
@@ -29,6 +29,10 @@ SMTP_HOST = os.getenv("SMTP_HOST", "localhost")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "1025"))
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASS = os.getenv("SMTP_PASS", "")
+GMAIL_SMTP_HOST = os.getenv("GMAIL_SMTP_HOST", "smtp.gmail.com")
+GMAIL_SMTP_PORT = int(os.getenv("GMAIL_SMTP_PORT", "587"))
+GMAIL_SMTP_USER = os.getenv("GMAIL_SMTP_USER", "")
+GMAIL_SMTP_PASS = os.getenv("GMAIL_SMTP_PASS", "")
 APPROVAL_BASE_URL = os.getenv("APPROVAL_BASE_URL", "http://localhost:8000")
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
@@ -56,23 +60,40 @@ class AgentState(TypedDict):
 
 
 def collect_data_node(state: AgentState) -> AgentState:
+    findings = []
+
+    # Always load mock/dummy data (tagged Mock)
+    with open(SAMPLE_JSON_PATH) as f:
+        data = json.load(f)
+    mock = data.get("findings", [])
+    if not INCLUDE_LITELLM_ROW:
+        mock = [x for x in mock if x.get("source") != "LiteLLM"]
+    for x in mock:
+        x["data_source"] = "Mock"
+
+    # Optionally / additionally collect live AWS (tagged AWS Live)
     if USE_LIVE_AWS:
-        import boto3
-        findings = _collect_live_aws()
+        try:
+            live = _collect_live_aws()
+            for x in live:
+                x["data_source"] = "AWS Live"
+            findings = mock + live
+        except Exception as e:
+            print(f"[WARN] Live AWS collection failed, using mock only: {e}")
+            findings = mock
     else:
-        with open(SAMPLE_JSON_PATH) as f:
-            data = json.load(f)
-        findings = data.get("findings", [])
-        if not INCLUDE_LITELLM_ROW:
-            findings = [f for f in findings if f.get("source") != "LiteLLM"]
+        findings = mock
 
     today = date.today().isoformat()
     normalized = []
     for f in findings:
+        fid = f.get("finding_id") or f"CTA-{len(normalized)+1:03d}"
         normalized.append({
-            "finding_id": f["finding_id"],
+            "finding_id": fid,
             "date_detected": today,
             "source": f.get("source", "AWS"),
+            "data_source": f.get("data_source", "Mock"),
+            "region": f.get("region", ""),
             "team_owner": f.get("team_owner", "Platform"),
             "resource_id_model": f.get("resource_id_model", ""),
             "description": f.get("description", ""),
@@ -81,6 +102,7 @@ def collect_data_node(state: AgentState) -> AgentState:
             "current_monthly_cost": float(f.get("current_monthly_cost", 0.0)),
             "est_daily_savings": float(f.get("est_daily_savings", 0.0)),
             "est_monthly_savings": float(f.get("est_monthly_savings", 0.0)),
+            "remark": f.get("remark", ""),
             "email_alert_sent": "No",
             "approval_status": "Pending Approval",
             "execution_status": "Not Started",
@@ -91,68 +113,237 @@ def collect_data_node(state: AgentState) -> AgentState:
 
 def _collect_live_aws() -> List[dict]:
     import boto3
-    ec2 = boto3.client("ec2")
-    cloudwatch = boto3.client("cloudwatch")
-    rds = boto3.client("rds")
-    compute = boto3.client("compute-optimizer")
+    default_region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
+    if not default_region:
+        try:
+            default_region = boto3.Session().region_name  # honor ~/.aws/config region
+        except Exception:
+            default_region = None
+
+    # Discover all enabled regions; fall back to the configured/default region
+    regions = []
+    try:
+        discover_kwargs = {"region_name": default_region} if default_region else {}
+        ec2_meta = boto3.client("ec2", **discover_kwargs)
+        regions = [r["RegionName"] for r in ec2_meta.describe_regions(AllRegions=False)["Regions"]]
+    except Exception as e:
+        print(f"[WARN] Region discovery failed: {e}")
+    if not regions:
+        regions = [default_region] if default_region else ["us-east-1"]
 
     findings = []
+    seq = 0
 
-    instances = ec2.describe_instances()
-    for reservation in instances["Reservations"]:
-        for inst in reservation["Instances"]:
-            inst_id = inst["InstanceId"]
-            cpu_avg = _get_cloudwatch_cpu(cloudwatch, inst_id)
-            if cpu_avg is not None and cpu_avg < 5.0:
-                findings.append({
-                    "finding_id": f"CTA-{len(findings)+1:03d}",
-                    "source": "AWS",
-                    "team_owner": "Platform",
-                    "resource_id_model": inst_id,
-                    "description": f"EC2 instance idle: average CPU {cpu_avg:.1f}% over 7 days",
-                    "category": "Idle Resource",
-                    "recommended_action": "stop/terminate",
-                    "current_monthly_cost": 85.00,
-                    "est_daily_savings": 2.80,
-                    "est_monthly_savings": 85.00,
-                })
+    def add(region_name, **kw):
+        nonlocal seq
+        seq += 1
+        findings.append({
+            "finding_id": f"AWS-{seq:03d}",
+            "source": "AWS",
+            "region": region_name,
+            "team_owner": kw.pop("team_owner", "Platform"),
+            "resource_id_model": kw.pop("resource_id_model", ""),
+            "description": kw.pop("description", ""),
+            "category": kw.pop("category", "Cost Opportunity"),
+            "recommended_action": kw.pop("recommended_action", "review"),
+            "current_monthly_cost": float(kw.pop("current_monthly_cost", 0.0)),
+            "est_daily_savings": float(kw.pop("est_daily_savings", 0.0)),
+            "est_monthly_savings": float(kw.pop("est_monthly_savings", 0.0)),
+            **kw,
+        })
 
-    volumes = ec2.describe_volumes()
-    for vol in volumes["Volumes"]:
-        vol_id = vol["VolumeId"]
-        if vol["State"] == "available":
-            findings.append({
-                "finding_id": f"CTA-{len(findings)+1:03d}",
-                "source": "AWS",
-                "team_owner": "Backend",
-                "resource_id_model": vol_id,
-                "description": f"EBS volume unattached for 14+ days",
-                "category": "Unattached Storage",
-                "recommended_action": "snapshot+delete",
-                "current_monthly_cost": 20.00,
-                "est_daily_savings": 0.67,
-                "est_monthly_savings": 20.00,
-            })
+    for region_name in regions:
+        try:
+            ec2 = boto3.client("ec2", region_name=region_name)
+            cloudwatch = boto3.client("cloudwatch", region_name=region_name)
+            rds = boto3.client("rds", region_name=region_name)
+        except Exception as e:
+            print(f"[WARN] Cannot init clients for {region_name}: {e}")
+            continue
 
-    dbs = rds.describe_db_instances()
-    for db in dbs["DBInstances"]:
-        db_id = db["DBInstanceIdentifier"]
-        conn_avg = _get_cloudwatch_connections(cloudwatch, db_id)
-        if conn_avg is not None and conn_avg < 10.0:
-            findings.append({
-                "finding_id": f"CTA-{len(findings)+1:03d}",
-                "source": "AWS",
-                "team_owner": "Data",
-                "resource_id_model": db_id,
-                "description": f"RDS instance underutilized: connections {conn_avg:.1f} over 7 days",
-                "category": "Underutilized Resource",
-                "recommended_action": "downsize",
-                "current_monthly_cost": 150.00,
-                "est_daily_savings": 5.00,
-                "est_monthly_savings": 150.00,
-            })
+        # EC2: running idle + stopped (EBS storage cost)
+        try:
+            instances = ec2.describe_instances()
+            for reservation in instances.get("Reservations", []):
+                for inst in reservation.get("Instances", []):
+                    inst_id = inst["InstanceId"]
+                    state = inst.get("State", {}).get("Name", "unknown")
+                    instance_type = inst.get("InstanceType", "unknown")
+                    cpu_avg = _get_cloudwatch_cpu(cloudwatch, inst_id) if state == "running" else None
+                    if state == "stopped":
+                        vol_cost = 0.0
+                        try:
+                            vols = ec2.describe_volumes(Filters=[{"Name": "attachment.instance-id", "Values": [inst_id]}])
+                            for v in vols.get("Volumes", []):
+                                size_gb = float(v.get("Size", 0))
+                                cost_per_gb = 0.08 if v.get("VolumeType") == "gp3" else 0.10
+                                vol_cost += size_gb * cost_per_gb
+                        except Exception:
+                            vol_cost = _estimate_ebs_cost(inst)
+                        if vol_cost > 0:
+                            add(region_name,
+                                team_owner="Platform",
+                                resource_id_model=inst_id,
+                                description=f"[{region_name}] EC2 STOPPED ({instance_type}); attached EBS still incurring storage cost (~{vol_cost:.2f}/mo)",
+                                category="Stopped Resource / Storage Cost",
+                                recommended_action="review+terminate",
+                                current_monthly_cost=round(vol_cost, 2),
+                                est_daily_savings=round(vol_cost / 30, 2),
+                                est_monthly_savings=round(vol_cost, 2))
+                    elif state == "running" and cpu_avg is not None and cpu_avg < 5.0:
+                        add(region_name,
+                            team_owner="Platform",
+                            resource_id_model=inst_id,
+                            description=f"[{region_name}] EC2 idle: avg CPU {cpu_avg:.1f}% over 7 days ({instance_type})",
+                            category="Idle Resource",
+                            recommended_action="stop/terminate",
+                            current_monthly_cost=_estimate_instance_cost(instance_type),
+                            est_daily_savings=round(_estimate_instance_cost(instance_type) / 30, 2),
+                            est_monthly_savings=_estimate_instance_cost(instance_type))
+        except Exception as e:
+            print(f"[WARN] EC2 describe failed {region_name}: {e}")
+
+        # EBS volumes: available (unattached) = savings
+        try:
+            volumes = ec2.describe_volumes()
+            for vol in volumes.get("Volumes", []):
+                vol_id = vol["VolumeId"]
+                vol_state = vol.get("State", "unknown")
+                size_gb = float(vol.get("Size", 0))
+                cost_per_gb = 0.08 if vol.get("VolumeType") == "gp3" else 0.10
+                monthly = round(size_gb * cost_per_gb, 2)
+                if vol_state == "available":
+                    add(region_name,
+                        team_owner="Backend",
+                        resource_id_model=vol_id,
+                        description=f"[{region_name}] EBS volume {vol_id} UNATTACHED ({size_gb:.0f}GB {vol.get('VolumeType','')})",
+                        category="Unattached Storage",
+                        recommended_action="snapshot+delete",
+                        current_monthly_cost=monthly,
+                        est_daily_savings=round(monthly / 30, 2),
+                        est_monthly_savings=monthly)
+        except Exception as e:
+            print(f"[WARN] EBS describe failed {region_name}: {e}")
+
+        # RDS: underutilized or stopped
+        try:
+            dbs = rds.describe_db_instances()
+            for db in dbs.get("DBInstances", []):
+                db_id = db["DBInstanceIdentifier"]
+                db_state = db.get("DBInstanceStatus", "unknown")
+                engine = db.get("Engine", "unknown")
+                conn_avg = _get_cloudwatch_connections(cloudwatch, db_id) if db_state == "available" else None
+                if db_state == "stopped":
+                    add(region_name,
+                        team_owner="Data",
+                        resource_id_model=db_id,
+                        description=f"[{region_name}] RDS STOPPED ({engine}); storage still incurring cost",
+                        category="Stopped Resource / Storage Cost",
+                        recommended_action="review+delete",
+                        current_monthly_cost=_estimate_rds_storage_cost(db),
+                        est_daily_savings=round(_estimate_rds_storage_cost(db) / 30, 2),
+                        est_monthly_savings=_estimate_rds_storage_cost(db))
+                elif conn_avg is not None and conn_avg < 10.0:
+                    add(region_name,
+                        team_owner="Data",
+                        resource_id_model=db_id,
+                        description=f"[{region_name}] RDS underutilized: connections {conn_avg:.1f} over 7 days ({engine})",
+                        category="Underutilized Resource",
+                        recommended_action="downsize",
+                        current_monthly_cost=_estimate_rds_cost(db),
+                        est_daily_savings=round(_estimate_rds_cost(db) / 30, 2),
+                        est_monthly_savings=_estimate_rds_cost(db))
+        except Exception as e:
+            print(f"[WARN] RDS describe failed {region_name}: {e}")
+
+    # S3 is global (single pass, region = "global")
+    try:
+        s3 = boto3.client("s3")
+        findings.extend(_collect_s3_findings(s3, add, region="global"))
+    except Exception as e:
+        print(f"[WARN] S3 collection failed: {e}")
 
     return findings
+
+
+def _collect_s3_findings(s3, add, region: str = "global") -> List[dict]:
+    findings = []
+    try:
+        buckets = s3.list_buckets().get("Buckets", [])
+    except Exception:
+        return findings
+    for b in buckets:
+        name = b["Name"]
+        try:
+            ml = s3.list_multipart_uploads(Bucket=name)
+            uploads = ml.get("Uploads", [])
+            if uploads:
+                est = round(len(uploads) * 0.50, 2)
+                add(region,
+                    team_owner="Storage",
+                    resource_id_model=name,
+                    description=f"S3 bucket '{name}' has {len(uploads)} incomplete multipart upload(s) incurring storage cost",
+                    category="S3 Incomplete Uploads",
+                    recommended_action="abort+cleanup",
+                    current_monthly_cost=est,
+                    est_daily_savings=round(est / 30, 2),
+                    est_monthly_savings=est)
+        except Exception:
+            pass
+        try:
+            objs = s3.list_objects_v2(Bucket=name, MaxKeys=1)
+            if "Contents" not in objs:
+                add(region,
+                    team_owner="Storage",
+                    resource_id_model=name,
+                    description=f"S3 bucket '{name}' is empty (no objects) — candidate for deletion",
+                    category="S3 Empty Bucket",
+                    recommended_action="delete",
+                    current_monthly_cost=0.0,
+                    est_daily_savings=0.0,
+                    est_monthly_savings=0.0)
+        except Exception:
+            pass
+    return findings
+
+
+def _estimate_instance_cost(instance_type: str) -> float:
+    """Rough on-demand monthly cost estimate for common EC2 types (USD)."""
+    table = {
+        "t3.micro": 7.50, "t3.small": 15.00, "t3.medium": 30.00, "t3.large": 60.00,
+        "t2.micro": 5.00, "m5.large": 70.00, "m5.xlarge": 140.00, "m6i.large": 70.00,
+        "c5.large": 45.00, "c5.xlarge": 90.00, "r5.large": 120.00, "r5.xlarge": 240.00,
+    }
+    return table.get(instance_type, 50.00)
+
+
+def _estimate_ebs_cost(inst: dict) -> float:
+    """Estimate attached EBS storage monthly cost for a stopped/instance."""
+    total = 0.0
+    try:
+        for blk in inst.get("BlockDeviceMappings", []):
+            vp = blk.get("Ebs", {})
+            size_gb = float(vp.get("VolumeSize", 0))
+            total += size_gb * 0.08
+    except Exception:
+        pass
+    return round(total, 2)
+
+
+def _estimate_rds_cost(db: dict) -> float:
+    """Rough RDS monthly cost estimate (instance + storage) in USD."""
+    class_map = {"db.t3.micro": 15.00, "db.t3.small": 30.00, "db.t3.medium": 60.00,
+                 "db.m5.large": 120.00, "db.r5.large": 240.00, "db.m5.xlarge": 240.00}
+    itype = db.get("InstanceClass", "db.t3.micro")
+    base = class_map.get(itype, 100.00)
+    storage_gb = float(db.get("AllocatedStorage", 20))
+    storage_cost = storage_gb * 0.115
+    return round(base + storage_cost, 2)
+
+
+def _estimate_rds_storage_cost(db: dict) -> float:
+    """RDS storage-only monthly cost (for stopped instances)."""
+    return round(float(db.get("AllocatedStorage", 20)) * 0.115, 2)
 
 
 def _get_cloudwatch_cpu(cw, instance_id: str) -> Optional[float]:
@@ -309,9 +500,14 @@ def _write_postgres(findings: List[dict]) -> None:
             email_alert_sent VARCHAR(10),
             approval_status VARCHAR(50),
             execution_status VARCHAR(50),
+            region VARCHAR(50) DEFAULT '',
             created_at TIMESTAMP DEFAULT NOW()
         )
     """)
+    # Migration: add new columns for existing databases
+    cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS data_source VARCHAR(20) DEFAULT 'Mock'")
+    cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS remark TEXT")
+    cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS region VARCHAR(50) DEFAULT ''")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS approvals (
             id SERIAL PRIMARY KEY,
@@ -328,8 +524,9 @@ def _write_postgres(findings: List[dict]) -> None:
         cur.execute("""
             INSERT INTO findings (finding_id, date_detected, source, team_owner, resource_id_model,
                 description, category, recommended_action, current_monthly_cost, est_daily_savings,
-                est_monthly_savings, email_alert_sent, approval_status, execution_status)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                est_monthly_savings, email_alert_sent, approval_status, execution_status,
+                data_source, remark, region)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (finding_id) DO UPDATE SET
                 date_detected = EXCLUDED.date_detected,
                 source = EXCLUDED.source,
@@ -344,12 +541,15 @@ def _write_postgres(findings: List[dict]) -> None:
                 email_alert_sent = EXCLUDED.email_alert_sent,
                 approval_status = EXCLUDED.approval_status,
                 execution_status = EXCLUDED.execution_status,
+                data_source = EXCLUDED.data_source,
+                region = EXCLUDED.region,
                 created_at = NOW()
         """, (
             f["finding_id"], f["date_detected"], f["source"], f["team_owner"],
             f["resource_id_model"], f["description"], f["category"], f["recommended_action"],
             f["current_monthly_cost"], f["est_daily_savings"], f["est_monthly_savings"],
             f["email_alert_sent"], f["approval_status"], f["execution_status"],
+            f.get("data_source", "Mock"), f.get("remark", ""), f.get("region", ""),
         ))
     conn.commit()
     cur.close()
@@ -382,8 +582,7 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
     </ul>
     <p>These actions can be executed to reduce our AWS spend and align with the company's cost optimization goals.
     We recommend moving these actions forward with the necessary approvals to achieve the estimated monthly savings.</p>
-    <p>Please refer to the attached Excel sheet for complete details.</p>
-    <p>Thanks!</p>
+    <p>Please refer the attachment for information in details. Thanks!</p>
     """
 
     # Limited columns for mail body table
@@ -399,7 +598,7 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
         <tr>
             <td>{f['finding_id']}</td><td>{f['date_detected']}</td><td>{f['source']}</td>
             <td>{f['team_owner']}</td><td>{f['recommended_action']}</td>
-            <td class="num">${f['est_monthly_savings']:,.2f}</td>
+            <td class="num"><b>${f['est_monthly_savings']:,.2f}</b></td>
             <td>{_approval_badge(f['approval_status'])}</td>
             <td class="actions"><a href="{approve_link}" style="color:#2563eb;font-weight:600">Approve</a></td>
         </tr>
@@ -467,13 +666,20 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
         except Exception as e:
             print(f"[WARN] Excel attachment failed: {e}")
 
-    try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-            if SMTP_USER and SMTP_PASS:
-                server.login(SMTP_USER, SMTP_PASS)
-            server.send_message(msg)
-    except Exception as e:
-        print(f"[WARN] Email send failed: {e}")
+    def _smtp_send(host, port, user, pw, label):
+        try:
+            with smtplib.SMTP(host, port) as server:
+                server.starttls() if port in (587, 465) else None
+                if user and pw:
+                    server.login(user, pw)
+                server.send_message(msg)
+            print(f"[INFO] Email sent via {label} ({host}:{port})")
+        except Exception as e:
+            print(f"[WARN] Email send via {label} failed: {e}")
+
+    _smtp_send(SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, "Mailpit")
+    if GMAIL_SMTP_USER and GMAIL_SMTP_PASS:
+        _smtp_send(GMAIL_SMTP_HOST, GMAIL_SMTP_PORT, GMAIL_SMTP_USER, GMAIL_SMTP_PASS, "Gmail")
 
 
 def build_graph():
@@ -538,20 +744,40 @@ def _fetch_kpis():
         conn.close()
 
 
-def _fetch_findings(limit=None):
+def _fetch_findings(limit=None, data_source=None):
     sql = ("SELECT finding_id, date_detected, source, team_owner, resource_id_model, description, "
            "category, recommended_action, current_monthly_cost, est_daily_savings, est_monthly_savings, "
-           "email_alert_sent, approval_status, execution_status FROM findings ORDER BY finding_id")
+           "email_alert_sent, approval_status, execution_status, data_source, remark, region FROM findings WHERE 1=1")
+    params = []
+    if data_source:
+        sql += " AND data_source = %s"
+        params.append(data_source)
+    sql += " ORDER BY finding_id"
     if limit:
         sql += f" LIMIT {int(limit)}"
     conn = psycopg2.connect(DATABASE_URL)
     try:
         cur = conn.cursor()
-        cur.execute(sql)
+        if params:
+            cur.execute(sql, params)
+        else:
+            cur.execute(sql)
         cols = [d[0] for d in cur.description]
         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
         cur.close()
         return rows
+    finally:
+        conn.close()
+
+
+def _fetch_source_counts():
+    conn = psycopg2.connect(DATABASE_URL)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT data_source, COUNT(*), COALESCE(SUM(est_monthly_savings),0) FROM findings GROUP BY data_source")
+        rows = cur.fetchall()
+        cur.close()
+        return {src: {"count": int(c), "monthly": float(m)} for src, c, m in rows}
     finally:
         conn.close()
 
@@ -562,10 +788,14 @@ def _finding_row(f, full=False):
         action = '<span class="badge success">Approved</span>'
     else:
         action = f'<a class="btn btn-outline btn-sm" href="/approve/{fid}">Approve</a>'
+    src_badge = _badge(f.get("data_source", "Mock"), "info" if f.get("data_source") == "AWS Live" else "neutral")
+    remark = f.get("remark") or ""
     if full:
         return (
-            f'<tr><td class="mono">{fid}</td><td>{f["date_detected"]}</td><td>{f["source"]}</td>'
-            f'<td>{f["team_owner"]}</td><td class="mono">{f["resource_id_model"]}</td>'
+            f'<tr><td class="mono">{fid}</td><td>{f["date_detected"]}</td>'
+            f'<td>{f["source"]} {src_badge}</td>'
+            f'<td>{f["team_owner"]}</td><td>{f.get("region") or "-"}</td>'
+            f'<td class="mono">{f["resource_id_model"]}</td>'
             f'<td>{f["description"]}</td><td>{f["category"]}</td><td>{f["recommended_action"]}</td>'
             f'<td class="num">{_money(f["current_monthly_cost"])}</td>'
             f'<td class="num">{_money(f["est_daily_savings"])}</td>'
@@ -573,6 +803,10 @@ def _finding_row(f, full=False):
             f'<td>{f["email_alert_sent"]}</td>'
             f'<td>{_approval_badge(f["approval_status"])}</td>'
             f'<td>{_execution_badge(f["execution_status"])}</td>'
+            f'<td class="remark-cell"><form method="post" action="/update_remark/{fid}" class="remark-form">'
+            f'<input type="hidden" name="data_source" value="{f.get("data_source","Mock")}" />'
+            f'<input type="text" name="remark" value="{remark}" placeholder="Add remark…" />'
+            f'<button class="btn btn-primary btn-sm" type="submit">Save</button></form></td>'
             f'<td class="actions">{action}</td></tr>'
         )
     return (
@@ -585,7 +819,12 @@ def _finding_row(f, full=False):
     )
 
 
-def _render_page(title, content, active=""):
+def _render_page(title, content, active="home"):
+    nav = [("home", "Dashboard", "/"), ("findings", "Findings", "/findings"), ("run", "Run Agent", "/run-agent")]
+    nav_html = "".join(
+        f'<a href="{href}" class="{"active" if active == key else ""}">{label}</a>'
+        for key, label, href in nav
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -595,64 +834,206 @@ def _render_page(title, content, active=""):
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header class="navbar">
-  <div class="navbar-inner">
-    <a class="brand" href="/"><span class="logo">$</span> Cost Tracking Agent</a>
-    <nav class="nav-links">
-      <a href="/" class="{'active' if active=='home' else ''}">Home</a>
-      <a href="/findings" class="{'active' if active=='findings' else ''}">Findings</a>
-      <a href="/run-agent" class="{'active' if active=='run' else ''}">Run Agent</a>
-      <span class="sep"></span>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="side-brand"><span class="logo">$</span> Cost Tracking Agent</div>
+    <nav class="side-nav">{nav_html}</nav>
+    <div class="side-external">
+      <div class="side-label">External</div>
+      <a href="http://localhost:8025" target="_blank" rel="noopener">Mail</a>
       <a href="http://localhost:3000" target="_blank" rel="noopener">Grafana</a>
-      <a href="http://localhost:8025" target="_blank" rel="noopener">Mailpit</a>
-    </nav>
-  </div>
-</header>
-<main class="container">
+      <a href="/download-excel">Excel report</a>
+    </div>
+    <div class="side-foot">Local monitoring demo<br>Data in PostgreSQL · Reports via Mailpit</div>
+  </aside>
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-title">{title}</div>
+      <div class="topbar-meta">Cost Tracking Agent</div>
+    </header>
+    <main class="container">
 {content}
-</main>
-<footer class="footer">
-  <div class="inner">
-    <span>Cost Tracking Agent · Local monitoring demo</span>
-    <span>Data stored in PostgreSQL · Reports emailed via Mailpit</span>
+    </main>
   </div>
-</footer>
+</div>
 </body>
 </html>"""
+
+
+def _esc(s) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _cost_vs_savings_chart(findings: List[dict]) -> str:
+    """Grouped bar chart: current monthly cost vs estimated monthly savings, by category."""
+    agg: dict = {}
+    for f in findings:
+        c = f.get("category") or "Other"
+        a = agg.setdefault(c, {"cost": 0.0, "savings": 0.0})
+        a["cost"] += float(f.get("current_monthly_cost") or 0)
+        a["savings"] += float(f.get("est_monthly_savings") or 0)
+    if not agg:
+        return '<p class="muted">No data to chart yet. Run the agent to generate findings.</p>'
+    cats = sorted(agg.items(), key=lambda kv: kv[1]["cost"], reverse=True)[:8]
+    max_cost = max((v["cost"] for _, v in cats), default=1) or 1
+    max_sav = max((v["savings"] for _, v in cats), default=1) or 1
+    bars = ""
+    for cat, v in cats:
+        cw = max(2, min(100, (v["cost"] / max_cost) * 100))
+        sw = max(2, min(100, (v["savings"] / max_sav) * 100))
+        bars += (
+            f'<div class="bar-group">'
+            f'<div class="bar-col"><div class="bar cost" style="height:{cw}%"></div>'
+            f'<div class="bar save" style="height:{sw}%"></div></div>'
+            f'<div class="bar-label">{_esc(cat)[:22]}</div></div>'
+        )
+    return (
+        '<div class="chart">'
+        '<div class="chart-legend">'
+        '<span><span class="swatch cost"></span>Current Monthly Cost</span>'
+        '<span><span class="swatch save"></span>Est. Monthly Savings</span>'
+        '</div>'
+        f'<div class="chart-bars">{bars}</div>'
+        '</div>'
+    )
+
+
+def _category_breakdown_chart(findings: List[dict]) -> str:
+    agg: dict = {}
+    for f in findings:
+        c = f.get("category") or "Other"
+        agg[c] = agg.get(c, 0) + float(f.get("est_monthly_savings") or 0)
+    if not agg:
+        return '<p class="muted">No data to chart yet. Run the agent to generate findings.</p>'
+    items = sorted(agg.items(), key=lambda kv: kv[1], reverse=True)[:7]
+    maxv = max((v for _, v in items), default=1) or 1
+    rows = ""
+    for cat, v in items:
+        w = max(2, min(100, (v / maxv) * 100))
+        rows += (
+            f'<div class="hbar-row">'
+            f'<div class="hbar-label" title="{_esc(cat)}">{_esc(cat)}</div>'
+            f'<div class="hbar-track"><div class="hbar-fill" style="width:{w}%"></div></div>'
+            f'<div class="hbar-val">{_money(v)}</div></div>'
+        )
+    return f'<div class="hbar-list">{rows}</div>'
+
+
+@app.get("/download-excel")
+def download_excel():
+    if not EXCEL_PATH.exists():
+        findings = _fetch_findings()
+        if findings:
+            _write_excel(findings)
+    if not EXCEL_PATH.exists():
+        return RedirectResponse("/run-agent?status=error", status_code=303)
+    return FileResponse(str(EXCEL_PATH), media_type=
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=f"Cost_Tracking_Findings_{date.today().isoformat()}.xlsx")
 
 
 @app.get("/", response_class=HTMLResponse)
 def home(approved: str = None, error: str = None, fid: str = None):
     k = _fetch_kpis()
     recent = _fetch_findings(limit=8)
+    src_counts = _fetch_source_counts()
+    all_rows = _fetch_findings()
     rows = "".join(_finding_row(f, full=False) for f in recent) if recent else (
         '<tr><td colspan="8" class="empty">No findings yet. Run the agent to generate findings.</td></tr>'
     )
+    chart = _cost_vs_savings_chart(all_rows)
+    mock_n = src_counts.get("Mock", {}).get("count", 0)
+    aws_n = src_counts.get("AWS Live", {}).get("count", 0)
+
     alert = ""
     if approved:
-        alert = f'<div class="alert alert-success">✅ Finding <b>{approved}</b> approved — marked as Approved and Ready to Execute.</div>'
+        alert = f'<div class="alert alert-success">Finding <b>{approved}</b> approved — marked as Approved and Ready to Execute.</div>'
     if error == "not_found":
-        alert = f'<div class="alert alert-error">❌ Finding <b>{fid}</b> not found.</div>'
+        alert = f'<div class="alert alert-error">Finding <b>{fid}</b> not found.</div>'
+
     content = f"""
     {alert}
     <section class="hero">
       <h1>Cost Tracking Agent</h1>
       <p>Automated AWS cost-optimization monitoring that detects idle and underutilized resources,
-         estimates savings, and routes findings for approval.</p>
+         estimates savings, and routes findings for approval. Suggestions are indicative and should be
+         validated against usage before execution.</p>
       <div class="row">
         <form action="/run-agent" method="post" style="margin:0"><button class="btn btn-primary" type="submit">Run Agent</button></form>
         <a class="btn btn-secondary" href="/findings">View All Findings</a>
-        <a class="btn btn-secondary" href="http://localhost:3000" target="_blank" rel="noopener">Open Grafana Dashboard</a>
+        <a class="btn btn-secondary" href="/download-excel">Download Excel Report</a>
       </div>
     </section>
 
     <div class="kpi-grid">
-      <div class="kpi accent"><div class="label">Total Findings</div><div class="value">{k['total']}</div><div class="sub">Active optimization opportunities</div></div>
-      <div class="kpi"><div class="label">Current Monthly Cost</div><div class="value">{_money(k['cost'])}</div><div class="sub">Total identified resource cost</div></div>
-      <div class="kpi success"><div class="label">Est. Monthly Savings</div><div class="value">{_money(k['monthly'])}</div><div class="sub">Projected monthly savings</div></div>
-      <div class="kpi"><div class="label">Est. Daily Savings</div><div class="value">{_money(k['daily'])}</div><div class="sub">Projected per day</div></div>
-      <div class="kpi success"><div class="label">Approved</div><div class="value">{k['approved']}</div><div class="sub">Ready to execute</div></div>
-      <div class="kpi warning"><div class="label">Pending Approval</div><div class="value">{k['pending']}</div><div class="sub">Awaiting action</div></div>
+      <div class="kpi accent">
+        <div class="icon">📊</div>
+        <div class="label">Total Findings</div>
+        <div class="value">{k['total']}</div>
+        <div class="sub">Active optimization opportunities</div>
+      </div>
+      <div class="kpi">
+        <div class="icon">💰</div>
+        <div class="label">Current Monthly Cost</div>
+        <div class="value">{_money(k['cost'])}</div>
+        <div class="sub">Total identified resource cost</div>
+      </div>
+      <div class="kpi success">
+        <div class="icon">✅</div>
+        <div class="label">Est. Monthly Savings</div>
+        <div class="value">{_money(k['monthly'])}</div>
+        <div class="sub">Projected if all approved</div>
+      </div>
+      <div class="kpi">
+        <div class="icon">📅</div>
+        <div class="label">Est. Daily Savings</div>
+        <div class="value">{_money(k['daily'])}</div>
+        <div class="sub">Projected per day</div>
+      </div>
+    </div>
+
+    <div class="section cols-2">
+      <div class="card">
+        <div class="card-head">
+          <h2>Cost vs Estimated Savings</h2>
+          <small>By category · all sources</small>
+        </div>
+        {chart}
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Savings by Category</h2>
+          <small>Estimated monthly savings</small>
+        </div>
+        {_category_breakdown_chart(all_rows)}
+      </div>
+    </div>
+
+    <div class="section cols-2">
+      <div class="card">
+        <div class="card-head">
+          <h2>Data Sources</h2>
+          <small>Mock and live AWS findings</small>
+        </div>
+        <div class="src-row">
+          <div class="src-item"><span class="src-dot mock"></span><b>Mock / Dummy</b><span class="src-count">{mock_n} findings · {_money(src_counts.get('Mock', {}).get('monthly', 0))} / mo</span></div>
+          <div class="src-item"><span class="src-dot aws"></span><b>AWS Live</b><span class="src-count">{aws_n} findings · {_money(src_counts.get('AWS Live', {}).get('monthly', 0))} / mo</span></div>
+        </div>
+        <p class="muted" style="margin:14px 0 0 0">Switch between Mock and AWS Live on the Findings page using the tabs.</p>
+        <div class="row" style="margin-top:12px">
+          <a class="btn btn-outline btn-sm" href="/findings?data_source=Mock">Mock tab</a>
+          <a class="btn btn-outline btn-sm" href="/findings?data_source=AWS%20Live">AWS Live tab</a>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>How it works</h3></div>
+        <div class="steps">
+          <div class="step"><div class="stext"><strong>Collect</strong><span>Sample or live AWS resource data across regions.</span></div></div>
+          <div class="step"><div class="stext"><strong>Analyze</strong><span>LLM identifies idle/underutilized resources and estimates savings.</span></div></div>
+          <div class="step"><div class="stext"><strong>Report</strong><span>Excel + Postgres updated; email sent via Mailpit (and Gmail if configured).</span></div></div>
+          <div class="step"><div class="stext"><strong>Approve</strong><span>Review findings, approve to mark ready to execute.</span></div></div>
+        </div>
+      </div>
     </div>
 
     <div class="section">
@@ -674,25 +1055,15 @@ def home(approved: str = None, error: str = None, fid: str = None):
       </div>
     </div>
 
-    <div class="section cols-3">
-      <div class="card">
-        <div class="card-head"><h3>Run Agent</h3></div>
-        <p class="muted">Collect resources, analyze with the LLM, update Excel/Postgres, and email the daily report.</p>
-        <form action="/run-agent" method="post" style="margin:0"><button class="btn btn-primary" type="submit">Run Agent Now</button></form>
-      </div>
-      <div class="card">
-        <div class="card-head"><h3>Reports &amp; Inbox</h3></div>
-        <div class="row" style="margin-top:4px">
-          <a class="btn btn-outline btn-sm" href="http://localhost:8025" target="_blank" rel="noopener">Open Mailpit</a>
-        </div>
-        <p class="muted" style="margin-top:14px; margin-bottom:0">Daily findings land in the Mailpit inbox; dashboards live in Grafana.</p>
-      </div>
-      <div class="card">
-        <div class="card-head"><h3>How it works</h3></div>
-        <div class="steps">
-          <div class="step"><div class="stext"><strong>Collect</strong><span>Sample or live AWS resource data.</span></div></div>
-          <div class="step"><div class="stext"><strong>Analyze</strong><span>LLM identifies idle/underutilized resources and savings.</span></div></div>
-          <div class="step"><div class="stext"><strong>Report</strong><span>Excel + Postgres updated; email sent via Mailpit.</span></div></div>
+    <div class="section">
+      <div class="card quick-actions">
+        <div class="card-head"><h3>Quick Actions</h3></div>
+        <div class="qa-row">
+          <form action="/run-agent" method="post" style="margin:0"><button class="btn btn-primary" type="submit">Run Agent Now</button></form>
+          <a class="btn btn-outline" href="/findings">Review Findings</a>
+          <a class="btn btn-outline" href="/download-excel">Export Excel Report</a>
+          <a class="btn btn-outline" href="http://localhost:8025" target="_blank" rel="noopener">Open Mail</a>
+          <a class="btn btn-outline" href="http://localhost:3000" target="_blank" rel="noopener">Open Grafana</a>
         </div>
       </div>
     </div>
@@ -701,38 +1072,70 @@ def home(approved: str = None, error: str = None, fid: str = None):
 
 
 @app.get("/findings", response_class=HTMLResponse)
-def findings_page():
-    findings = _fetch_findings()
+def findings_page(data_source: str = None):
+    allowed = {None, "Mock", "AWS Live"}
+    if data_source not in allowed:
+        data_source = None
+    findings = _fetch_findings(data_source=data_source)
     k = _fetch_kpis()
+
+    # Per-source KPIs
+    def kpi_for(src):
+        rows = _fetch_findings(data_source=src) if src else _fetch_findings()
+        total = len(rows)
+        monthly = sum(r["est_monthly_savings"] for r in rows)
+        approved = sum(1 for r in rows if r["approval_status"] == "Approved")
+        pending = total - approved
+        return total, monthly, approved, pending
+
+    all_total, all_monthly, all_approved, all_pending = kpi_for(None)
+    mock_total, mock_monthly, mock_approved, mock_pending = kpi_for("Mock")
+    aws_total, aws_monthly, aws_approved, aws_pending = kpi_for("AWS Live")
+
+    def tab_link(label, src, count):
+        active_cls = "active" if (src or None) == data_source else ""
+        href = "/findings" + (f"?data_source={urllib.parse.quote(src)}" if src else "")
+        return f'<a class="tab {active_cls}" href="{href}">{label} <span class="tab-count">{count}</span></a>'
+
     rows = "".join(_finding_row(f, full=True) for f in findings) if findings else (
-        '<tr><td colspan="15" class="empty">No findings yet. Run the agent to generate findings.</td></tr>'
+        '<tr><td colspan="17" class="empty">No findings found. Run the agent to generate findings.</td></tr>'
     )
+
     content = f"""
-    <div class="row" style="margin-bottom:18px">
+    <div class="row" style="margin-bottom:14px">
       <div class="spacer"><h1>Findings</h1></div>
       <form action="/run-agent" method="post" style="margin:0"><button class="btn btn-primary" type="submit">Run Agent</button></form>
     </div>
+
+    <div class="tabs">
+      {tab_link("All", None, all_total)}
+      {tab_link("Mock", "Mock", mock_total)}
+      {tab_link("AWS Live", "AWS Live", aws_total)}
+    </div>
+
     <div class="kpi-grid">
-      <div class="kpi accent"><div class="label">Total</div><div class="value">{k['total']}</div></div>
+      <div class="kpi accent"><div class="label">Total</div><div class="value">{all_total}</div><div class="sub">All sources</div></div>
       <div class="kpi"><div class="label">Current Monthly Cost</div><div class="value">{_money(k['cost'])}</div></div>
       <div class="kpi success"><div class="label">Est. Monthly Savings</div><div class="value">{_money(k['monthly'])}</div></div>
-      <div class="kpi warning"><div class="label">Pending</div><div class="value">{k['pending']}</div></div>
-      <div class="kpi success"><div class="label">Approved</div><div class="value">{k['approved']}</div></div>
+      <div class="kpi warning"><div class="label">Pending</div><div class="value">{all_pending}</div></div>
+      <div class="kpi success"><div class="label">Approved</div><div class="value">{all_approved}</div></div>
     </div>
+
     <div class="section">
       <div class="card">
         <div class="card-head">
           <h2>All Findings</h2>
-          <small>{len(findings)} record(s) · click Approve to mark approved &amp; ready to execute</small>
+          <small>{len(findings)} record(s) · add a Remark, then Approve to mark ready to execute</small>
         </div>
         <div class="table-wrap">
           <table class="data">
             <thead><tr>
-              <th>Finding ID</th><th>Date Detected</th><th>Source</th><th>Team / Owner</th>
-              <th>Resource ID / Model</th><th>Description</th><th>Optimization Category</th>
-              <th>Recommended Action</th><th class="num">Current Monthly Cost ($)</th>
-              <th class="num">Est. Daily Savings ($)</th><th class="num">Est. Monthly Savings ($)</th>
-              <th>Email Alert Sent</th><th>Approval Status</th><th>Execution Status</th><th class="actions">Action</th>
+              <th>Finding ID</th><th>Date Detected</th><th>Source</th><th>Owner</th>
+              <th>Region</th><th>Resource ID / Model</th><th>Description</th><th>Optimization Category</th>
+              <th>Recommended Action</th><th class="num">Current Cost ($)</th>
+              <th class="num">Daily Savings ($)</th><th class="num">Monthly Savings ($)</th>
+              <th>Email Sent</th><th>Approval Status</th><th>Execution Status</th>
+              <th>Remark / Comment</th><th class="actions">Action</th>
             </tr></thead>
             <tbody>{rows}</tbody>
           </table>
@@ -741,6 +1144,22 @@ def findings_page():
     </div>
     """
     return _render_page("Findings", content, active="findings")
+
+
+@app.post("/update_remark/{finding_id}")
+def update_remark(finding_id: str, remark: str = Form(""), data_source: str = Form("Mock")):
+    conn = psycopg2.connect(DATABASE_URL)
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE findings SET remark = %s WHERE finding_id = %s", (remark, finding_id))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    # Preserve the current tab filter if it is valid
+    if data_source in ("Mock", "AWS Live"):
+        return RedirectResponse(f"/findings?data_source={urllib.parse.quote(data_source)}", status_code=303)
+    return RedirectResponse("/findings", status_code=303)
 
 
 @app.get("/run-agent", response_class=HTMLResponse)

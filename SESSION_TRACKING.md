@@ -340,3 +340,143 @@ SESSION UPDATE — 2026-12-23 (user requests 1-4) — COMPLETED
      columns; no server errors.
 
 Server running (bgp_2a1c284fe001TX6o5kRl7Jmb9a).
+
+================================================================================
+SESSION UPDATE — 2026-12-24 (dual data sources + tabs + remark + AWS) — DONE
+================================================================================
+1. Home page enhanced: added "Data Sources" card (Mock/Dummy vs AWS Live counts)
+   + CSS (.src-*). Kept single Grafana CTA. Verified 200.
+2. Dual data sources with clickable tabs:
+   - collect_data_node now ALWAYS loads mock (data_source='Mock') and, when
+     USE_LIVE_AWS=true, also live AWS (data_source='AWS Live', AWS-xxx ids).
+     On live failure -> graceful mock-only fallback (verified with no creds).
+   - /findings?data_source=Mock|AWS Live|All tabs with counts + URL-encoded
+     (AWS%20Live). Verified filtering + empty state.
+3. Shows all resources regardless running/stopped with cost+savings potential:
+   - _collect_live_aws expanded: EC2 running-idle AND stopped (EBS storage cost),
+     EBS available volumes, RDS underutilized/stopped, + new S3 (incomplete
+     multipart uploads, empty buckets). Cost/savings estimates via helper fns
+     (_estimate_instance_cost/_estimate_ebs_cost/_estimate_rds_cost/_estimate_rds_storage_cost).
+4. Remark/Comment column on findings page with inline Save -> POST /update_remark/{id}
+   (uses Form, needs python-multipart), redirects back preserving tab. Verified save.
+5. Schema: findings ADD COLUMN data_source VARCHAR(20) DEFAULT 'Mock' + remark TEXT
+   (ALTER TABLE ... IF NOT EXISTS for existing DBs). _write_postgres/_fetch_findings/
+   _finding_row updated; full table now shows Source (badge) + Remark columns.
+6. AWS credentials NOT stored: .env.example no longer has keys; instructs user to
+   run `aws configure` (boto3 default chain). Collector uses boto3 default creds
+   + region from AWS_REGION or aws config. READ-ONLY IAM perms needed:
+   ec2:DescribeInstances/Volumes, rds:DescribeDBInstances,
+   s3:ListAllMyBuckets/ListBucket/ListMultipartUploads, cloudwatch:GetMetricStatistics.
+   Awaiting user confirmation before live AWS testing (user configures creds locally).
+
+================================================================================
+SESSION UPDATE — 2026-12-24 (region column + dashboard redesign + excel export) — DONE
+================================================================================
+1. Region column end-to-end:
+   - _collect_live_aws emits region; collect_data_node normalizes it into findings.
+   - _write_postgres CREATE TABLE + ALTER ADD COLUMN region + INSERT/UPDATE include region.
+   - _fetch_findings SELECT includes region; _finding_row(full) shows Region column
+     (combined with Source text+badge, 17 columns total). Mock rows show "-" region.
+   - NOTE: region ALTER only runs inside _write_postgres (on agent run), NOT at app
+     startup -> had to POST /run-agent once to add the column to the live DB. Verified
+     via psql (\d findings shows region) and /findings 200 with Region header.
+2. Dashboard redesign (/):
+   - _render_page -> left sidebar app shell: side-nav tabs (Dashboard/Findings/Run Agent)
+     + side-external bar (Mail, Grafana, Excel report) + side-foot. Consistent across
+     all pages (active state passed per route).
+   - Home KPIs reduced to the 4 requested: Total Findings, Current Monthly Cost,
+     Est. Monthly Savings, Est. Daily Savings.
+   - New _cost_vs_savings_chart(): grouped bar chart (current cost vs est monthly
+     savings by category, top 8) rendered with pure CSS bars (no CDN, offline-safe).
+   - Data Sources card shows per-source counts + monthly savings + Mock/AWS Live tab links.
+   - Quick Actions card at bottom (Run Agent Now, Review Findings, Export Excel, Open
+     Mail, Open Grafana). Hero note: suggestions are indicative / validate before execution.
+   - Removed old 6-KPI grid and cols-3 "how it works" card set.
+3. Excel export:
+   - New GET /download-excel: regenerates from DB if missing, returns FileResponse with
+     xlsx content type + attachment filename Cost_Tracking_Findings_YYYY-MM-DD.xlsx.
+   - Verified: 200, content-type
+     application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, valid zip magic PK\x03\x04.
+4. Email refinements (_send_email):
+   - Savings amount now bold (<b>$...</b>) in the 8-column mail table.
+   - Closing wording changed to "Please refer the attachment for information in details.
+     Thanks!" (matches requested ending).
+   - Excel attachment already implemented (MIMEApplication of EXCEL_PATH) — verified in
+     Mailpit: attachment Cost_Tracking_Findings_2026-12-24.xlsx (5.7KB, xlsx content type).
+5. /approve/{finding_id}: already returns 303 RedirectResponse to /?approved=<fid> after
+   updating Postgres + Excel (no HTML confirmation page). Verified redirect lands on / 200.
+6. Grafana cta-final (live, via API): already matches target — "Detailed Findings" table
+   panel with 14 columns (finding_id..execution_status), NO Action/Approve column and no
+   per-row approve links; plus stat tiles and 2 barcharts (Est. Monthly Savings by
+   Category, Findings by Category). docs/grafana-dashboard.json matches. No further
+   panel edit required for the Action/Approve removal/rename.
+
+Server restarted (bgp_2a792c783001lPfIcPHMnBK2gH). All routes / /findings
+(Mock/AWS Live/All) /download-excel /approve /run-agent verified 200/303.
+
+================================================================================
+SESSION UPDATE — 2026-12-24 (live AWS enabled + collector fixes) — DONE
+================================================================================
+User confirmed aws configure done in WSL (account 663570374206, region ap-south-1).
+Enabled live via USE_LIVE_AWS=true on the server and ran /run-agent.
+
+Collector fixes applied to _collect_live_aws:
+1. Region resolution: default_region now falls back to boto3.Session().region_name (honors
+   ~/.aws/config region from aws configure) when AWS_REGION/AWS_DEFAULT_REGION env unset;
+   previously defaulted to us-east-1 (which had no resources). Region discovery still
+   attempted; on UnauthorizedOperation (missing ec2:DescribeRegions) it uses the
+   configured region (ap-south-1). Note: ec2:DescribeRegions is NOT granted to the
+   IAM user — grant it if multi-region discovery is required; otherwise single-region
+   (ap-south-1) is used.
+2. Removed session_kwargs dict (which would have caused a duplicate-keyword TypeError
+   when both region_name positional and **session_kwargs were passed); all clients now
+   take region_name=region_name only. S3 client uses boto3.client("s3") (global).
+3. Stopped EC2 detection: _estimate_ebs_cost read VolumeSize from BlockDeviceMappings,
+   which describe_instances does not populate -> always 0, so stopped EC2 was never
+   flagged. Now fetches attached volumes via describe_volumes(filter attachment.instance-id)
+   and sums their size * rate. Stopped EC2 i-03b6833e6e51a892a (8GB EBS) now flagged
+   as AWS-001 (~$0.64/mo).
+4. RDS stopped database-1 flagged as AWS-002 (~$2.3/mo). S3 ListMultipartUploads is
+   AccessDenied for the IAM user -> bucket skipped (no S3 findings) unless that
+   permission is granted.
+
+Verified (USE_LIVE_AWS=true):
+- /run-agent -> 303, count=5 (3 Mock + 2 AWS Live).
+- /findings?data_source=AWS Live -> AWS-001, AWS-002, region ap-south-1, not empty.
+- /findings (All) -> CTA-001/002/004 + AWS-001/002 (5 total).
+- /findings?data_source=Mock -> 3 CTA rows.
+- /download-excel, /approve, / all 200.
+
+IAM permissions note: user lacks ec2:DescribeRegions and s3:ListMultipartUploads.
+Grant ec2:DescribeRegions (for all-region discovery) and s3:ListMultipartUploads
+(for S3 incomplete-upload detection) to broaden coverage; current config covers
+ap-south-1 EC2/EBS/RDS. All other read perms (DescribeInstances, DescribeVolumes,
+DescribeDBInstances, ListBuckets, CloudWatch GetMetricStatistics) work.
+
+================================================================================
+SESSION UPDATE — 2026-12-24 (beautify + mock data x10 + Gmail dual send) — DONE
+================================================================================
+1. Beautified main page (professional SaaS dashboard, modern 2026 patterns):
+   - Design system in style.css: tokens (colors/spacing/radius/shadow/font), refined
+     sidebar, glass topbar, gradient hero, hover-lift KPI cards with icons, badges,
+     tabs, tables, alerts, responsive breakpoints. Avoided glass-over-data and
+     decorative charts per best-practice guidance.
+   - Home layout: 4 KPI cards -> Cost-vs-Savings grouped bar chart + Savings-by-
+     Category horizontal bar chart (cols-2) -> Data Sources + How-it-works -> Recent
+     Findings table -> Quick Actions. Progressive disclosure, actions next to insight.
+   - Added _category_breakdown_chart() helper. _esc() helper added (was missing).
+2. Mock data expanded to 9 findings (CTA-001/002/004 + CTA-005..CTA-010): NAT
+   Gateway idle, Elastic IP unattached, Lambda over-provisioned, S3 empty bucket,
+   CloudFront low traffic, oversized EBS gp3. Total now $550.65/mo. CTA-003
+   (LiteLLM) remains optional via INCLUDE_LITELLM_ROW=true -> 10 total.
+3. Gmail dual-email support (no password stored in code):
+   - Added GMAIL_SMTP_HOST/PORT/USER/PASS env vars (defaults smtp.gmail.com:587).
+   - _send_email now sends via Mailpit (always) and additionally via Gmail when
+     GMAIL_SMTP_USER+PASS are set (STARTTLS, App Password). Uses a shared
+     _smtp_send helper with per-target error handling so one failure doesn't
+     block the other. Documented in .env.example (App Password, not account pw).
+   - Mailpit path unchanged; verified email still attaches Excel + bold savings.
+
+Verified: home 200 (sidebar/kpi/chart/hbar/quick-actions), findings 11 ids
+(9 mock + 2 live), /download-excel 200, /approve 303, /run-agent 303 count=11.
+Server: bgp_2a7d70c57001W5LBloTsFfM8wh (USE_LIVE_AWS=true).
