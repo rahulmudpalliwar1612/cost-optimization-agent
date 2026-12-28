@@ -701,6 +701,42 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+@app.on_event("startup")
+def _startup_migrate():
+    """Ensure findings table schema is up to date before serving requests."""
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS findings (
+                finding_id VARCHAR(50) PRIMARY KEY,
+                date_detected DATE,
+                source VARCHAR(50),
+                team_owner VARCHAR(100),
+                resource_id_model VARCHAR(200),
+                description TEXT,
+                category VARCHAR(100),
+                recommended_action VARCHAR(100),
+                current_monthly_cost NUMERIC,
+                est_daily_savings NUMERIC,
+                est_monthly_savings NUMERIC,
+                email_alert_sent VARCHAR(10),
+                approval_status VARCHAR(50),
+                execution_status VARCHAR(50),
+                region VARCHAR(50) DEFAULT '',
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        """)
+        cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS data_source VARCHAR(20) DEFAULT 'Mock'")
+        cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS remark TEXT")
+        cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS region VARCHAR(50) DEFAULT ''")
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f"[WARN] Startup migration failed: {e}")
+
+
 def _money(v):
     return f"${float(v):,.2f}"
 

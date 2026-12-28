@@ -454,6 +454,34 @@ ap-south-1 EC2/EBS/RDS. All other read perms (DescribeInstances, DescribeVolumes
 DescribeDBInstances, ListBuckets, CloudWatch GetMetricStatistics) work.
 
 ================================================================================
+SESSION UPDATE — 2026-12-28 (deploy.sh fix: python-multipart + startup migration) — DONE
+================================================================================
+User ran deploy.sh: containers up, Grafana loads, but cost agent UI options
+(findings/mail/run agent) were broken. Root cause: .venv lacked python-multipart,
+so the agent failed to start/serve form endpoints; deploy.sh installed only
+requirements.txt (which omitted python-multipart).
+
+Fixes:
+1. requirements.txt: added python-multipart. Installed it into .venv.
+2. agent/app.py: added @app.on_event("startup") _startup_migrate() that creates
+   the findings table and runs ALTER TABLE ADD COLUMN IF NOT EXISTS for
+   data_source/remark/region. This guarantees /findings works before the first
+   /run-agent (previously region column was only added during _write_postgres),
+   preventing 500s on a fresh DB.
+3. Verified with .venv python (the same interpreter deploy.sh uses):
+   - agent starts, binds 0.0.0.0:8000 ("Uvicorn running").
+   - / -> 200, /findings -> 200, /download-excel -> 200, /approve/{id} -> 303.
+   - POST /run-agent -> 303 (~69s; LLM summarization over 9 findings), DB now
+     has 9 Mock + 2 AWS Live, email sent via Mailpit.
+   - /findings renders all 11 ids (9 mock + 2 live) with Region column.
+
+Note: /run-agent takes ~70s because summarize_node calls the Ollama LLM over the
+full findings set. Functionally works; UX slowness is not a failure. Consider
+caching or shortening the prompt if faster runs are needed.
+
+Server running: bgp_2bc7e7bb9001JP36wehO0Tekm5 (.venv, USE_LIVE_AWS default false).
+
+================================================================================
 SESSION UPDATE — 2026-12-24 (beautify + mock data x10 + Gmail dual send) — DONE
 ================================================================================
 1. Beautified main page (professional SaaS dashboard, modern 2026 patterns):
