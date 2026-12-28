@@ -571,24 +571,19 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
     item_str = "; ".join(item_descs)
 
     summary_html = f"""
-    <p><strong>Executive Summary</strong></p>
-    <p>As a cost optimization analyst, we have identified the following flagged AWS resources:</p>
-    <p>{len(findings)} resource(s) with estimated monthly savings: {item_str}.</p>
-    <p><strong>Total estimated monthly savings: <b>{_money(total_monthly)}</b>.</strong></p>
-    <p>The flagged resources are idle, unattached, or underutilized, providing opportunities for cost optimization.
-    We recommend taking the following actions:</p>
-    <ul style="margin: 8px 0 8px 20px; padding: 0;">
-        {''.join(f"<li>{a}</li>" for a in action_lines)}
-    </ul>
-    <p>These actions can be executed to reduce our AWS spend and align with the company's cost optimization goals.
-    We recommend moving these actions forward with the necessary approvals to achieve the estimated monthly savings.</p>
-    <p>Please refer the attachment for information in details. Thanks!</p>
+    <div style="background:#f8fafc;border-left:4px solid #4f46e5;padding:12px 16px;border-radius:6px;margin-bottom:14px;">
+      <p style="margin:0 0 6px 0;"><strong>Executive Summary</strong></p>
+      <p style="margin:0;">Cost optimization scan flagged <b>{len(findings)} resource(s)</b> with an estimated
+      monthly savings of <b style="color:#047857;">{_money(total_monthly)}</b>. Flagged resources are idle,
+      unattached, or underutilized.</p>
+    </div>
+    <p style="margin:8px 0;"><strong>Recommended actions:</strong> {', '.join(sorted(set(f['recommended_action'] for f in findings)))}.</p>
+    <p style="margin:8px 0;">Please refer the attachment for information in details. Thanks!</p>
     """
 
-    # Limited columns for mail body table
+    # Limited columns for mail body table (crisp summary, not full sheet)
     MAIL_COLUMNS = [
-        "Finding ID", "Date Detected", "Source", "Team / Owner",
-        "Recommended Action", "Est. Monthly Savings ($)", "Approval Status", "Action",
+        "Finding ID", "Resource", "Recommended Action", "Est. Monthly Savings ($)", "Approval Status", "Action",
     ]
 
     html_rows = ""
@@ -596,8 +591,8 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
         approve_link = f"{APPROVAL_BASE_URL}/approve/{f['finding_id']}"
         html_rows += f"""
         <tr>
-            <td>{f['finding_id']}</td><td>{f['date_detected']}</td><td>{f['source']}</td>
-            <td>{f['team_owner']}</td><td>{f['recommended_action']}</td>
+            <td>{f['finding_id']}</td><td class="mono">{f['resource_id_model']}</td>
+            <td>{f['recommended_action']}</td>
             <td class="num"><b>${f['est_monthly_savings']:,.2f}</b></td>
             <td>{_approval_badge(f['approval_status'])}</td>
             <td class="actions"><a href="{approve_link}" style="color:#2563eb;font-weight:600">Approve</a></td>
@@ -628,7 +623,7 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
                     <tbody>
                         {html_rows}
                         <tr style="background: #e5e7eb;">
-                            <td colspan="5"><strong>TOTAL</strong></td>
+                            <td colspan="3"><strong>TOTAL</strong></td>
                             <td style="border:1px solid #e5e7eb;font-weight:bold;">{total_monthly_str}</td>
                             <td colspan="2" style="border:1px solid #e5e7eb;"></td>
                         </tr>
@@ -856,10 +851,15 @@ def _finding_row(f, full=False):
 
 
 def _render_page(title, content, active="home"):
-    nav = [("home", "Dashboard", "/"), ("findings", "Findings", "/findings"), ("run", "Run Agent", "/run-agent")]
+    nav = [("home", "Dashboard", "/", "🏠"), ("findings", "Findings", "/findings", "📋"), ("run", "Run Agent", "/run-agent", "▶️")]
     nav_html = "".join(
-        f'<a href="{href}" class="{"active" if active == key else ""}">{label}</a>'
-        for key, label, href in nav
+        f'<a href="{href}" class="{"active" if active == key else ""}"><span class="side-icon">{icon}</span>{label}</a>'
+        for key, label, href, icon in nav
+    )
+    external_html = (
+        '<a href="http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-overview?from=now-30d&to=now&timezone=browser&refresh=5s" target="_blank" rel="noopener"><span class="side-icon">📊</span>Grafana</a>'
+        '<a href="http://localhost:8025" target="_blank" rel="noopener"><span class="side-icon">✉️</span>Mail</a>'
+        '<a href="/download-excel"><span class="side-icon">📄</span>Excel report</a>'
     )
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -876,16 +876,12 @@ def _render_page(title, content, active="home"):
     <nav class="side-nav">{nav_html}</nav>
     <div class="side-external">
       <div class="side-label">External</div>
-      <a href="http://localhost:8025" target="_blank" rel="noopener">Mail</a>
-      <a href="http://localhost:3000" target="_blank" rel="noopener">Grafana</a>
-      <a href="/download-excel">Excel report</a>
+      {external_html}
     </div>
-    <div class="side-foot">Local monitoring demo<br>Data in PostgreSQL · Reports via Mailpit</div>
   </aside>
   <div class="app-main">
     <header class="topbar">
       <div class="topbar-title">{title}</div>
-      <div class="topbar-meta">Cost Tracking Agent</div>
     </header>
     <main class="container">
 {content}
@@ -917,11 +913,12 @@ def _cost_vs_savings_chart(findings: List[dict]) -> str:
     for cat, v in cats:
         cw = max(2, min(100, (v["cost"] / max_cost) * 100))
         sw = max(2, min(100, (v["savings"] / max_sav) * 100))
+        tip = f"{cat}: cost {_money(v['cost'])}, est. savings {_money(v['savings'])}"
         bars += (
-            f'<div class="bar-group">'
+            f'<a class="bar-group" href="/findings" title="{_esc(tip)}">'
             f'<div class="bar-col"><div class="bar cost" style="height:{cw}%"></div>'
             f'<div class="bar save" style="height:{sw}%"></div></div>'
-            f'<div class="bar-label">{_esc(cat)[:22]}</div></div>'
+            f'<div class="bar-label">{_esc(cat)[:22]}</div></a>'
         )
     return (
         '<div class="chart">'
@@ -1030,15 +1027,15 @@ def home(approved: str = None, error: str = None, fid: str = None):
 
     <div class="section cols-2">
       <div class="card">
-        <div class="card-head">
-          <h2>Cost vs Estimated Savings</h2>
-          <small>By category · all sources</small>
-        </div>
+      <div class="card-head">
+        <h2>📊 Cost vs Estimated Savings</h2>
+        <small>By category · all sources</small>
+      </div>
         {chart}
       </div>
       <div class="card">
         <div class="card-head">
-          <h2>Savings by Category</h2>
+          <h2>📈 Savings by Category</h2>
           <small>Estimated monthly savings</small>
         </div>
         {_category_breakdown_chart(all_rows)}
@@ -1048,7 +1045,7 @@ def home(approved: str = None, error: str = None, fid: str = None):
     <div class="section cols-2">
       <div class="card">
         <div class="card-head">
-          <h2>Data Sources</h2>
+          <h2>🔗 Data Sources</h2>
           <small>Mock and live AWS findings</small>
         </div>
         <div class="src-row">
@@ -1062,7 +1059,7 @@ def home(approved: str = None, error: str = None, fid: str = None):
         </div>
       </div>
       <div class="card">
-        <div class="card-head"><h3>How it works</h3></div>
+        <div class="card-head"><h3>⚙️ How it works</h3></div>
         <div class="steps">
           <div class="step"><div class="stext"><strong>Collect</strong><span>Sample or live AWS resource data across regions.</span></div></div>
           <div class="step"><div class="stext"><strong>Analyze</strong><span>LLM identifies idle/underutilized resources and estimates savings.</span></div></div>
@@ -1075,7 +1072,7 @@ def home(approved: str = None, error: str = None, fid: str = None):
     <div class="section">
       <div class="card">
         <div class="card-head">
-          <h2>Recent Findings</h2>
+          <h2>📋 Recent Findings</h2>
           <a class="btn btn-outline btn-sm" href="/findings">View all →</a>
         </div>
         <div class="table-wrap">
@@ -1093,13 +1090,13 @@ def home(approved: str = None, error: str = None, fid: str = None):
 
     <div class="section">
       <div class="card quick-actions">
-        <div class="card-head"><h3>Quick Actions</h3></div>
+        <div class="card-head"><h3>⚡ Quick Actions</h3></div>
         <div class="qa-row">
           <form action="/run-agent" method="post" style="margin:0"><button class="btn btn-primary" type="submit">Run Agent Now</button></form>
           <a class="btn btn-outline" href="/findings">Review Findings</a>
           <a class="btn btn-outline" href="/download-excel">Export Excel Report</a>
           <a class="btn btn-outline" href="http://localhost:8025" target="_blank" rel="noopener">Open Mail</a>
-          <a class="btn btn-outline" href="http://localhost:3000" target="_blank" rel="noopener">Open Grafana</a>
+          <a class="btn btn-outline" href="http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-overview?from=now-30d&to=now&timezone=browser&refresh=5s" target="_blank" rel="noopener">Open Grafana</a>
         </div>
       </div>
     </div>
@@ -1229,7 +1226,7 @@ def run_agent_page(status: str = None, count: int = 0):
         <div class="row">
           <a class="btn btn-outline btn-sm" href="/findings">Go to Findings</a>
           <a class="btn btn-outline btn-sm" href="http://localhost:8025" target="_blank" rel="noopener">Mailpit</a>
-          <a class="btn btn-outline btn-sm" href="http://localhost:3000" target="_blank" rel="noopener">Grafana</a>
+          <a class="btn btn-outline btn-sm" href="http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-overview?from=now-30d&to=now&timezone=browser&refresh=5s" target="_blank" rel="noopener">Grafana</a>
         </div>
       </div>
     </div>

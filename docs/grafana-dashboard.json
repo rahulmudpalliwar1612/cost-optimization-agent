@@ -420,7 +420,7 @@
           "h": 16,
           "w": 24,
           "x": 0,
-          "y": 4
+          "y": 12
         },
         "options": {
           "cellHeight": "sm",
@@ -439,7 +439,7 @@
         "targets": [
           {
             "format": "table",
-            "rawSql": "SELECT\n               finding_id,\n               date_detected,\n               source,\n               team_owner,\n               resource_id_model,\n               description,\n               category,\n               recommended_action,\n               current_monthly_cost,\n               est_daily_savings,\n               est_monthly_savings,\n               email_alert_sent,\n               approval_status,\n               execution_status\n               FROM findings\n               ORDER BY finding_id",
+            "rawSql": "SELECT\n               finding_id,\n               date_detected,\n               source,\n               team_owner,\n               resource_id_model,\n               category,\n               recommended_action,\n               est_monthly_savings,\n               email_alert_sent,\n               approval_status\n               FROM findings\n               ORDER BY finding_id",
             "refId": "A"
           }
         ],
@@ -469,7 +469,7 @@
           "h": 8,
           "w": 12,
           "x": 0,
-          "y": 20
+          "y": 4
         },
         "options": {
           "displayMode": "list",
@@ -516,7 +516,7 @@
           "h": 8,
           "w": 12,
           "x": 12,
-          "y": 20
+          "y": 4
         },
         "options": {
           "displayMode": "list",

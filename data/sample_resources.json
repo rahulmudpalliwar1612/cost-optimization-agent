@@ -12,8 +12,8 @@
       "category": "Idle Resource",
       "recommended_action": "stop/terminate",
       "current_monthly_cost": 85.00,
-      "est_daily_savings": 2.80,
-      "est_monthly_savings": 85.00,
+      "est_daily_savings": 2.27,
+      "est_monthly_savings": 68.00,
       "email_alert_sent": "No",
       "approval_status": "Pending Approval",
       "execution_status": "Not Started"
@@ -44,8 +44,8 @@
       "category": "AI Spend Spike (optional)",
       "recommended_action": "cache+cap",
       "current_monthly_cost": 120.00,
-      "est_daily_savings": 4.00,
-      "est_monthly_savings": 120.00,
+      "est_daily_savings": 3.00,
+      "est_monthly_savings": 90.00,
       "email_alert_sent": "No",
       "approval_status": "Pending Approval",
       "execution_status": "Not Started"
@@ -60,8 +60,8 @@
       "category": "Underutilized Resource",
       "recommended_action": "downsize",
       "current_monthly_cost": 150.00,
-      "est_daily_savings": 5.00,
-      "est_monthly_savings": 150.00,
+      "est_daily_savings": 2.50,
+      "est_monthly_savings": 75.00,
       "email_alert_sent": "No",
       "approval_status": "Pending Approval",
       "execution_status": "Not Started"
@@ -108,8 +108,8 @@
       "category": "Underutilized Resource",
       "recommended_action": "rightsize",
       "current_monthly_cost": 60.00,
-      "est_daily_savings": 2.00,
-      "est_monthly_savings": 60.00,
+      "est_daily_savings": 1.40,
+      "est_monthly_savings": 42.00,
       "email_alert_sent": "No",
       "approval_status": "Pending Approval",
       "execution_status": "Not Started"
@@ -156,8 +156,8 @@
       "category": "Unattached Storage",
       "recommended_action": "snapshot+downsize",
       "current_monthly_cost": 25.00,
-      "est_daily_savings": 0.83,
-      "est_monthly_savings": 25.00,
+      "est_daily_savings": 0.50,
+      "est_monthly_savings": 15.00,
       "email_alert_sent": "No",
       "approval_status": "Pending Approval",
       "execution_status": "Not Started"
@@ -165,11 +165,12 @@
   ],
   "total": {
     "current_monthly_cost": 550.65,
-    "est_daily_savings": 18.32,
-    "est_monthly_savings": 550.65
+    "est_daily_savings": 13.36,
+    "est_monthly_savings": 400.65
   },
   "notes": [
     "LiteLLM row (CTA-003) is optional/example only per team decision; not a live data source.",
-    "Can be excluded via INCLUDE_LITELLM_ROW=false env flag."
+    "Can be excluded via INCLUDE_LITELLM_ROW=false env flag.",
+    "est_monthly_savings reflects realistic partial savings (right-sizing/downsizing), not full termination, for non-idle resources."
   ]
 }
