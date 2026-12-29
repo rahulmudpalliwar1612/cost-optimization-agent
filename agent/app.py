@@ -12,12 +12,17 @@ from pathlib import Path
 import psycopg2
 import openpyxl
 from openpyxl.styles import Font, Alignment
-from fastapi import FastAPI, Request, Form
+from openpyxl.chart import BarChart, Reference
+from fastapi import FastAPI, Request, Form, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from langgraph.graph import StateGraph, END
 from langchain_ollama import ChatOllama
 from dotenv import load_dotenv
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+import secrets
 
 load_dotenv()
 
@@ -40,6 +45,16 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://cta:cta_password@localhos
 USE_LIVE_AWS = os.getenv("USE_LIVE_AWS", "false").lower() == "true"
 INCLUDE_LITELLM_ROW = os.getenv("INCLUDE_LITELLM_ROW", "false").lower() == "true"
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
+
+# Scheduling interval: daily | weekly | biweekly | monthly
+REPORT_INTERVAL = os.getenv("REPORT_INTERVAL", "daily").lower()
+
+# Confidential dashboard credentials (top-level cost owners only)
+CONFIDENTIAL_USER = os.getenv("CONFIDENTIAL_USER", "costowner")
+CONFIDENTIAL_PASS = os.getenv("CONFIDENTIAL_PASS", "CostOwner@2026")
+
+# Separate cost-savings Excel for top-level cost owners
+SAVINGS_EXCEL_PATH = BASE_DIR / os.getenv("SAVINGS_EXCEL_PATH", "Cost_Tracking_Savings_Report.xlsx")
 
 FINDING_IDS = ["CTA-001", "CTA-002", "CTA-004"]
 if INCLUDE_LITELLM_ROW:
@@ -435,6 +450,9 @@ def excel_postgres_email_node(state: AgentState) -> AgentState:
     _write_excel(findings)
     _write_postgres(findings)
 
+    # Update separate cost-savings Excel for top-level cost owners
+    _update_savings_excel()
+
     return {"raw_data": state.get("raw_data", {}), "findings": findings, "summary_text": summary_text}
 
 
@@ -560,25 +578,18 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
     # Build crisp professional summary from findings (consistent, not LLM-variant)
     total_cost = sum(f["current_monthly_cost"] for f in findings)
     total_monthly = sum(f["est_monthly_savings"] for f in findings)
-    item_descs = []
-    action_lines = []
-    for f in findings:
-        res = f["resource_id_model"] or f["finding_id"]
-        item_descs.append(f"{f['category']} ({f['resource_id_model']})")
-        action_lines.append(
-            f"{f['recommended_action']} — {f['resource_id_model']} — save {_money(f['est_monthly_savings'])} per month"
-        )
-    item_str = "; ".join(item_descs)
 
     summary_html = f"""
-    <div style="background:#f8fafc;border-left:4px solid #4f46e5;padding:12px 16px;border-radius:6px;margin-bottom:14px;">
+    <div style="background:#f8fafc;border-left:4px solid #4f46e5;padding:14px 18px;border-radius:8px;margin-bottom:18px;">
       <p style="margin:0 0 6px 0;"><strong>Executive Summary</strong></p>
       <p style="margin:0;">Cost optimization scan flagged <b>{len(findings)} resource(s)</b> with an estimated
-      monthly savings of <b style="color:#047857;">{_money(total_monthly)}</b>. Flagged resources are idle,
-      unattached, or underutilized.</p>
+      monthly savings of <b style="color:#047857;font-size:1.05em;">{_money(total_monthly)}</b>. Flagged resources are
+      idle, unattached, or underutilized.</p>
     </div>
-    <p style="margin:8px 0;"><strong>Recommended actions:</strong> {', '.join(sorted(set(f['recommended_action'] for f in findings)))}.</p>
-    <p style="margin:8px 0;">Please refer the attachment for information in details. Thanks!</p>
+
+    <p style="margin:10px 0 6px 0;"><strong>Please take a look on cost saving findings below and take action to approve or review each resource.</strong></p>
+    <p style="margin:10px 0 6px 0;"><strong>Recommended actions:</strong>
+      <span style="color:#334155;">{', '.join(sorted(set(f['recommended_action'] for f in findings)))}.</span></p>
     """
 
     # Limited columns for mail body table (crisp summary, not full sheet)
@@ -602,26 +613,37 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
         """
 
     total_monthly_str = _money(total_monthly)
-    html = f"""
-    <html><body style="font-family:'Segoe UI',Arial,sans-serif;margin:0;padding:0;background:#f1f5f9;color:#1e293b;line-height:1.6;">
-    <div style="max-width:720px;margin:24px auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 8px 24px rgba(15,23,42,.08);">
-      <div style="background:linear-gradient(135deg,#0f172a 0%,#312e81 100%);color:#fff;padding:24px 28px;">
-        <div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#cbd5e1;margin-bottom:4px;">Cost Tracking Agent</div>
-        <h2 style="margin:0;font-size:20px;font-weight:700;">Daily Cost Optimization Report</h2>
-        <p style="margin:6px 0 0 0;font-size:12px;color:#cbd5e1;">Generated {date.today().isoformat()} &nbsp;|&nbsp; {len(findings)} finding(s) &nbsp;|&nbsp; AWS cost review</p>
-      </div>
 
-      <div style="padding:24px 28px;">
-        <div style="background:#f8fafc;border-left:4px solid #4f46e5;padding:14px 18px;border-radius:8px;margin-bottom:18px;">
-          <p style="margin:0 0 6px 0;font-weight:700;color:#0f172a;">Executive Summary</p>
-          <p style="margin:0;">Cost optimization scan flagged <b>{len(findings)} resource(s)</b> with an estimated
-          monthly savings of <b style="color:#047857;font-size:1.05em;">{_money(total_monthly)}</b>. Flagged resources are
-          idle, unattached, or underutilized.</p>
-        </div>
-
-        <p style="margin:10px 0 6px 0;"><strong>Recommended actions:</strong>
-          <span style="color:#334155;">{', '.join(sorted(set(f['recommended_action'] for f in findings)))}.</span></p>
-
+    # Build findings block with collapsible toggle when more than 10 findings
+    if len(findings) > 10:
+        findings_block = f"""
+        <details style="margin-top:20px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+          <summary style="background:#f1f5f9;padding:12px 16px;font-weight:700;cursor:pointer;list-style:none;
+              display:flex;justify-content:space-between;align-items:center;">
+            <span>📋 View {len(findings)} Finding(s) — click to expand</span>
+            <span style="font-size:.85rem;color:#64748b;">toggle list</span>
+          </summary>
+          <div style="padding:0 16px 16px 16px;">
+            <table style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+              <thead>
+                <tr style="background:#1f2937;color:#fff;">
+                  {''.join(f'<th style="text-align:left;padding:10px 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;">{c}</th>' for c in MAIL_COLUMNS)}
+                </tr>
+              </thead>
+              <tbody>
+                {html_rows}
+                <tr style="background:#eef2ff;">
+                  <td colspan="3" style="padding:10px 8px;border-top:2px solid #4f46e5;"><strong>TOTAL</strong></td>
+                  <td style="padding:10px 8px;border-top:2px solid #4f46e5;font-weight:bold;color:#047857;">{total_monthly_str}</td>
+                  <td colspan="2" style="padding:10px 8px;border-top:2px solid #4f46e5;"></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+        """
+    else:
+        findings_block = f"""
         <div style="margin-top:20px;">
           <table style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
             <thead>
@@ -639,9 +661,22 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
             </tbody>
           </table>
         </div>
+        """
 
+    html = f"""
+    <html><body style="font-family:'Segoe UI',Arial,sans-serif;margin:0;padding:0;background:#f1f5f9;color:#1e293b;line-height:1.6;">
+    <div style="max-width:720px;margin:24px auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 8px 24px rgba(15,23,42,.08);">
+      <div style="background:linear-gradient(135deg,#0f172a 0%,#312e81 100%);color:#fff;padding:24px 28px;">
+        <div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#cbd5e1;margin-bottom:4px;">Cost Tracking Agent</div>
+        <h2 style="margin:0;font-size:20px;font-weight:700;">Daily Cost Optimization Report</h2>
+        <p style="margin:6px 0 0 0;font-size:12px;color:#cbd5e1;">Generated {date.today().isoformat()} &nbsp;|&nbsp; {len(findings)} finding(s) &nbsp;|&nbsp; AWS cost review</p>
+      </div>
+
+      <div style="padding:24px 28px;">
+        {summary_html}
+        {findings_block}
         <p style="font-size:11px;color:#64748b;margin-top:22px;line-height:1.6;">
-          Cost Tracking Agent — Automated daily report. Findings await your approval via the links above.
+          Cost Tracking Agent — Automated report. Findings await your approval via the links above.
           Full details are in the attached Excel sheet.
         </p>
       </div>
@@ -708,6 +743,37 @@ graph = build_graph()
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+# ---------- Background scheduler for recurring reports ----------
+security = HTTPBasic()
+scheduler = BackgroundScheduler()
+
+
+def _cron_for_interval(interval: str) -> CronTrigger:
+    interval = (interval or "daily").lower()
+    if interval == "weekly":
+        return CronTrigger(day_of_week="mon", hour=9, minute=0)
+    if interval == "biweekly":
+        return CronTrigger(day="1,15", hour=9, minute=0)
+    if interval == "monthly":
+        return CronTrigger(day=1, hour=9, minute=0)
+    return CronTrigger(hour=9, minute=0)  # daily
+
+
+def _scheduled_run():
+    try:
+        result = graph.invoke({
+            "raw_data": {},
+            "findings": [],
+            "summary_text": "",
+        })
+        print(f"[SCHEDULER] Auto-run complete — {len(result.get('findings', []))} findings")
+    except Exception as e:
+        print(f"[SCHEDULER] Auto-run failed: {e}")
+
+
+scheduler.add_job(_scheduled_run, _cron_for_interval(REPORT_INTERVAL), id="report_run", replace_existing=True)
+scheduler.start()
+
 
 @app.on_event("startup")
 def _startup_migrate():
@@ -738,6 +804,24 @@ def _startup_migrate():
         cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS data_source VARCHAR(20) DEFAULT 'Mock'")
         cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS remark TEXT")
         cur.execute("ALTER TABLE findings ADD COLUMN IF NOT EXISTS region VARCHAR(50) DEFAULT ''")
+        # Confidential savings tracking table (approved/acted findings)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS approved_savings (
+                id SERIAL PRIMARY KEY,
+                finding_id VARCHAR(50),
+                resource_id_model VARCHAR(200),
+                category VARCHAR(100),
+                recommended_action VARCHAR(100),
+                current_monthly_cost NUMERIC,
+                est_monthly_savings NUMERIC,
+                actual_monthly_savings NUMERIC DEFAULT 0,
+                approved_by VARCHAR(100),
+                approved_at TIMESTAMP DEFAULT NOW(),
+                action_taken VARCHAR(200),
+                status VARCHAR(50) DEFAULT 'Pending Execution',
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        """)
         conn.commit()
         cur.close()
         conn.close()
@@ -788,7 +872,17 @@ def _fetch_kpis():
         conn.close()
 
 
-def _fetch_findings(limit=None, data_source=None):
+_ALLOWED_SORT_COLS = {
+    "finding_id", "date_detected", "source", "team_owner", "resource_id_model",
+    "category", "recommended_action", "current_monthly_cost", "est_daily_savings",
+    "est_monthly_savings", "email_alert_sent", "approval_status", "execution_status",
+    "region",
+}
+
+
+def _fetch_findings(limit=None, offset=None, data_source=None, sort=None, order="asc"):
+    sort_col = sort if sort in _ALLOWED_SORT_COLS else "finding_id"
+    sort_dir = "DESC" if str(order).lower() == "desc" else "ASC"
     sql = ("SELECT finding_id, date_detected, source, team_owner, resource_id_model, description, "
            "category, recommended_action, current_monthly_cost, est_daily_savings, est_monthly_savings, "
            "email_alert_sent, approval_status, execution_status, data_source, remark, region FROM findings WHERE 1=1")
@@ -796,9 +890,11 @@ def _fetch_findings(limit=None, data_source=None):
     if data_source:
         sql += " AND data_source = %s"
         params.append(data_source)
-    sql += " ORDER BY finding_id"
-    if limit:
+    sql += f" ORDER BY {sort_col} {sort_dir}"
+    if limit is not None:
         sql += f" LIMIT {int(limit)}"
+    if offset is not None:
+        sql += f" OFFSET {int(offset)}"
     conn = psycopg2.connect(DATABASE_URL)
     try:
         cur = conn.cursor()
@@ -873,6 +969,7 @@ def _render_page(title, content, active="home"):
         '<a href="http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-overview?from=now-30d&to=now&timezone=browser&refresh=5s" target="_blank" rel="noopener"><span class="side-icon">📊</span>Grafana</a>'
         '<a href="http://localhost:8025" target="_blank" rel="noopener"><span class="side-icon">✉️</span>Mail</a>'
         '<a href="/download-excel"><span class="side-icon">📄</span>Excel report</a>'
+        '<a href="/confidential/login" style="border-color:rgba(239,68,68,.35);"><span class="side-icon" style="color:#ef4444;">🔐</span>Confidential</a>'
     )
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -976,6 +1073,17 @@ def download_excel():
     return FileResponse(str(EXCEL_PATH), media_type=
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=f"Cost_Tracking_Findings_{date.today().isoformat()}.xlsx")
+
+
+@app.get("/download-savings-excel")
+def download_savings_excel():
+    if not SAVINGS_EXCEL_PATH.exists():
+        _update_savings_excel()
+    if not SAVINGS_EXCEL_PATH.exists():
+        return RedirectResponse("/confidential/dashboard", status_code=303)
+    return FileResponse(str(SAVINGS_EXCEL_PATH), media_type=
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=f"Cost_Tracking_Savings_{date.today().isoformat()}.xlsx")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1118,12 +1226,33 @@ def home(approved: str = None, error: str = None, fid: str = None):
 
 
 @app.get("/findings", response_class=HTMLResponse)
-def findings_page(data_source: str = None):
+def findings_page(request: Request, data_source: str = None, sort: str = None, order: str = "asc",
+                  page: int = 1, per_page: int = 20):
     allowed = {None, "Mock", "AWS Live"}
     if data_source not in allowed:
         data_source = None
-    findings = _fetch_findings(data_source=data_source)
+    page = max(1, int(page or 1))
+    per_page = int(per_page) if per_page in (10, 20, 50, 100, 200) else 20
+    offset = (page - 1) * per_page
+
+    findings = _fetch_findings(limit=per_page, offset=offset, data_source=data_source,
+                               sort=sort, order=order)
     k = _fetch_kpis()
+
+    # Total count for pagination (all matching rows)
+    conn = psycopg2.connect(DATABASE_URL)
+    try:
+        cur = conn.cursor()
+        if data_source:
+            cur.execute("SELECT COUNT(*) FROM findings WHERE data_source = %s", (data_source,))
+        else:
+            cur.execute("SELECT COUNT(*) FROM findings")
+        total_count = cur.fetchone()[0]
+        cur.close()
+    finally:
+        conn.close()
+
+    total_pages = max(1, (total_count + per_page - 1) // per_page)
 
     # Per-source KPIs
     def kpi_for(src):
@@ -1143,9 +1272,40 @@ def findings_page(data_source: str = None):
         href = "/findings" + (f"?data_source={urllib.parse.quote(src)}" if src else "")
         return f'<a class="tab {active_cls}" href="{href}">{label} <span class="tab-count">{count}</span></a>'
 
+    def sort_link(col, label):
+        is_current = sort == col
+        next_order = "desc" if (is_current and order == "asc") else "asc"
+        arrow = " ▲" if (is_current and order == "asc") else (" ▼" if is_current else "")
+        qs = f"data_source={urllib.parse.quote(data_source)}&" if data_source else ""
+        qs += f"sort={col}&order={next_order}&page={page}&per_page={per_page}"
+        return f'<a href="/findings?{qs}" class="sort-link">{label}{arrow}</a>'
+
     rows = "".join(_finding_row(f, full=True) for f in findings) if findings else (
         '<tr><td colspan="17" class="empty">No findings found. Run the agent to generate findings.</td></tr>'
     )
+
+    # Pagination controls
+    pag_html = ""
+    if total_pages > 1:
+        page_items = []
+        per_page_items = []
+        for p in range(1, total_pages + 1):
+            p_active = "active" if p == page else ""
+            p_qs = f"data_source={urllib.parse.quote(data_source)}&" if data_source else ""
+            p_qs += f"sort={sort or ''}&order={order}&page={p}&per_page={per_page}"
+            page_items.append(f'<a class="pag-btn {p_active}" href="/findings?{p_qs}">{p}</a>')
+        for pp in (10, 20, 50, 100, 200):
+            pp_active = "active" if per_page == pp else ""
+            pp_qs = f"data_source={urllib.parse.quote(data_source)}&" if data_source else ""
+            pp_qs += f"sort={sort or ''}&order={order}&page={page}&per_page={pp}"
+            per_page_items.append(f'<a class="pag-btn {pp_active}" href="/findings?{pp_qs}">{pp}</a>')
+        pag_html = f"""
+        <div class="row" style="margin-top:14px;justify-content:center;gap:6px;">
+          <div class="muted" style="margin-right:10px;">Showing page <b>{page}</b> of <b>{total_pages}</b> ({total_count} records)</div>
+          <div class="pag-wrap">{''.join(page_items)}</div>
+          <div style="margin-left:10px;">Per page: {' '.join(per_page_items)}</div>
+        </div>
+        """
 
     content = f"""
     <div class="row" style="margin-bottom:14px">
@@ -1171,21 +1331,33 @@ def findings_page(data_source: str = None):
       <div class="card">
         <div class="card-head">
           <h2>All Findings</h2>
-          <small>{len(findings)} record(s) · add a Remark, then Approve to mark ready to execute</small>
+          <small>{len(findings)} record(s) · add a Remark, then Approve to mark ready to execute · sortable columns</small>
         </div>
         <div class="table-wrap">
           <table class="data">
             <thead><tr>
-              <th>Finding ID</th><th>Date Detected</th><th>Source</th><th>Owner</th>
-              <th>Region</th><th>Resource ID / Model</th><th>Description</th><th>Optimization Category</th>
-              <th>Recommended Action</th><th class="num">Current Cost ($)</th>
-              <th class="num">Daily Savings ($)</th><th class="num">Monthly Savings ($)</th>
-              <th>Email Sent</th><th>Approval Status</th><th>Execution Status</th>
-              <th>Remark / Comment</th><th class="actions">Action</th>
+              <th>{sort_link('finding_id', 'Finding ID')}</th>
+              <th>{sort_link('date_detected', 'Date Detected')}</th>
+              <th>{sort_link('source', 'Source')}</th>
+              <th>{sort_link('team_owner', 'Owner')}</th>
+              <th>{sort_link('region', 'Region')}</th>
+              <th>{sort_link('resource_id_model', 'Resource ID / Model')}</th>
+              <th>{sort_link('description', 'Description')}</th>
+              <th>{sort_link('category', 'Optimization Category')}</th>
+              <th>{sort_link('recommended_action', 'Recommended Action')}</th>
+              <th class="num">{sort_link('current_monthly_cost', 'Current Cost ($)')}</th>
+              <th class="num">{sort_link('est_daily_savings', 'Daily Savings ($)')}</th>
+              <th class="num">{sort_link('est_monthly_savings', 'Monthly Savings ($)')}</th>
+              <th>{sort_link('email_alert_sent', 'Email Sent')}</th>
+              <th>{sort_link('approval_status', 'Approval Status')}</th>
+              <th>{sort_link('execution_status', 'Execution Status')}</th>
+              <th>Remark / Comment</th>
+              <th class="actions">Action</th>
             </tr></thead>
             <tbody>{rows}</tbody>
           </table>
         </div>
+        {pag_html}
       </div>
     </div>
     """
@@ -1339,6 +1511,297 @@ def _update_excel_approval(finding_id: str) -> None:
             ws.cell(row=row, column=14, value="Ready to Execute")
             break
     wb.save(str(EXCEL_PATH))
+
+
+def _update_savings_excel() -> None:
+    """Generate separate cost-savings Excel for top-level cost owners.
+    Tab 1: 'Total Cost Saving' with chart. Monthly tabs: Jan 2026, Feb 2026, ..."""
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT finding_id, resource_id_model, category, recommended_action,
+                   current_monthly_cost, est_monthly_savings, actual_monthly_savings,
+                   approved_by, approved_at, status
+            FROM approved_savings ORDER BY approved_at DESC
+        """)
+        rows = cur.fetchall()
+        cur.close(); conn.close()
+    except Exception:
+        rows = []
+
+    wb = openpyxl.Workbook()
+
+    # Tab 1: Total Cost Saving with chart
+    ws1 = wb.active
+    ws1.title = "Total Cost Saving"
+    ws1["A1"] = "Total Cost Saving — Executive Summary"
+    ws1["A1"].font = Font(bold=True, size=14, color="1F2937")
+    ws1["A3"] = "Total Estimated Monthly Savings ($)"
+    ws1["B3"] = round(sum(r[5] if r[5] else 0 for r in rows), 2)
+    ws1["A4"] = "Total Actual Savings Realized ($)"
+    ws1["B4"] = round(sum(r[6] if r[6] else 0 for r in rows), 2)
+    ws1["A5"] = "Total Approved Findings"
+    ws1["B5"] = len(rows)
+
+    # Chart data table
+    ws1["A7"] = "Finding ID"
+    ws1["B7"] = "Est. Monthly Savings ($)"
+    ws1["C7"] = "Actual Savings ($)"
+    for i, r in enumerate(rows, start=8):
+        ws1.cell(row=i, column=1, value=r[0])
+        ws1.cell(row=i, column=2, value=r[5])
+        ws1.cell(row=i, column=3, value=r[6])
+    last_row = 7 + len(rows)
+    if rows:
+        chart = BarChart()
+        chart.type = "col"
+        chart.title = "Est. Monthly Savings by Finding"
+        data = Reference(ws1, min_col=2, min_row=7, max_row=last_row)
+        cats = Reference(ws1, min_col=1, min_row=8, max_row=last_row)
+        chart.add_data(data, titles_from_data=True)
+        chart.set_categories(cats)
+        chart.y_axis.title = "Est. Monthly Savings ($)"
+        chart.x_axis.title = "Finding ID"
+        ws1.add_chart(chart, "E3")
+
+    # Monthly tabs (group by approved_at month)
+    from collections import defaultdict
+    monthly = defaultdict(list)
+    for r in rows:
+        try:
+            m = r[8].strftime("%b %Y") if r[8] else "Unknown"
+        except Exception:
+            m = "Unknown"
+        monthly[m].append(r)
+
+    for month, mrows in sorted(monthly.items(), key=lambda x: datetime.strptime(x[0], "%b %Y") if x[0] != "Unknown" else datetime.min):
+        ws = wb.create_sheet(title=month[:31])
+        ws["A1"] = f"Cost Savings — {month}"
+        ws["A1"].font = Font(bold=True, size=13, color="1F2937")
+        headers = ["Finding ID", "Resource", "Category", "Recommended Action",
+                   "Monthly Cost ($)", "Est. Savings ($)", "Actual Savings ($)", "Status"]
+        for ci, h in enumerate(headers, start=1):
+            cell = ws.cell(row=3, column=ci, value=h)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = openpyxl.styles.PatternFill(start_color="4F46E5", end_color="4F46E5", fill_type="solid")
+        for ri, r in enumerate(mrows, start=4):
+            vals = [r[0], r[1], r[2], r[3], round(r[4] or 0, 2), round(r[5] or 0, 2), round(r[6] or 0, 2), r[9]]
+            for ci, v in enumerate(vals, start=1):
+                ws.cell(row=ri, column=ci, value=v)
+        for ci in range(1, len(headers) + 1):
+            ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = 24
+
+    wb.save(str(SAVINGS_EXCEL_PATH))
+
+
+def _require_confidential(request: Request):
+    auth = request.headers.get("authorization")
+    if not auth:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
+        )
+    try:
+        scheme, token = auth.split(" ", 1)
+        import base64
+        decoded = base64.b64decode(token).decode("utf-8")
+        username, _, password = decoded.partition(":")
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid auth header",
+            headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
+        )
+    if not (secrets.compare_digest(username, CONFIDENTIAL_USER) and secrets.compare_digest(password, CONFIDENTIAL_PASS)):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid credentials",
+            headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
+        )
+    return username
+
+
+@app.get("/confidential/login", response_class=HTMLResponse)
+def confidential_login():
+    content = """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Confidential Cost Dashboard — Login</title>
+      <link rel="stylesheet" href="/static/style.css">
+    </head>
+    <body style="background:var(--bg);font-family:var(--font);display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
+      <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:40px 48px;max-width:420px;width:100%;box-shadow:var(--shadow-lg);">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:24px;">
+          <div style="width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#6366f1,#0ea5e9);display:grid;place-items:center;color:#fff;font-weight:800;">$</div>
+          <div><div style="font-weight:700;color:var(--text);">Confidential Cost Dashboard</div><div style="font-size:.8rem;color:var(--muted);">Top-level cost owners only</div></div>
+        </div>
+        <form method="post" action="/confidential/login">
+          <div style="margin-bottom:16px;">
+            <label style="display:block;font-size:.85rem;font-weight:600;color:var(--text-2);margin-bottom:6px;">Username</label>
+            <input name="username" style="width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);font-size:.95rem;" required />
+          </div>
+          <div style="margin-bottom:24px;">
+            <label style="display:block;font-size:.85rem;font-weight:600;color:var(--text-2);margin-bottom:6px;">Password</label>
+            <input name="password" type="password" style="width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);font-size:.95rem;" required />
+          </div>
+          <button type="submit" class="btn btn-primary" style="width:100%;">Sign in</button>
+        </form>
+        <p style="font-size:.78rem;color:var(--muted);margin-top:16px;text-align:center;">
+          Access restricted to authorized cost-owner team. All data is confidential.
+        </p>
+      </div>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content)
+
+
+@app.post("/confidential/login")
+def confidential_login_post(request: Request, username: str = Form(...), password: str = Form(...)):
+    if not (secrets.compare_digest(username, CONFIDENTIAL_USER) and secrets.compare_digest(password, CONFIDENTIAL_PASS)):
+        return HTMLResponse(
+            content="<html><body style='padding:24px;font-family:var(--font);'><p style='color:red;font-weight:600;'>Invalid credentials.</p>"
+                    "<a href='/confidential/login' style='color:var(--primary);'>Try again</a></body></html>",
+            status_code=401,
+        )
+    resp = RedirectResponse("/confidential/dashboard", status_code=303)
+    # Set a simple session cookie
+    import base64
+    token = base64.b64encode(f"{username}:{password}".encode()).decode()
+    resp.set_cookie("cta_conf_session", token, httponly=True, max_age=8*3600, path="/")
+    return resp
+
+
+@app.get("/confidential/dashboard", response_class=HTMLResponse)
+def confidential_dashboard(request: Request):
+    username = _require_confidential(request)
+    conn = psycopg2.connect(DATABASE_URL)
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT finding_id, resource_id_model, category, recommended_action,
+                   current_monthly_cost, est_monthly_savings, actual_monthly_savings,
+                   approved_by, approved_at, action_taken, status
+            FROM approved_savings ORDER BY approved_at DESC
+        """)
+        rows = cur.fetchall()
+        cur.execute("SELECT COALESCE(SUM(est_monthly_savings),0), COALESCE(SUM(actual_monthly_savings),0), COUNT(*) FROM approved_savings")
+        total_est, total_actual, total_count = cur.fetchone()
+        cur.close()
+    finally:
+        conn.close()
+
+    rows_html = ""
+    for r in rows:
+        fid, res, cat, action, cost, est_sav, act_sav, appr_by, appr_at, action_taken, status = r
+        rows_html += f"""
+        <tr>
+          <td class="mono">{fid}</td><td class="mono">{res}</td><td>{cat}</td>
+          <td>{action}</td><td class="num">{_money(cost)}</td>
+          <td class="num">{_money(est_sav)}</td><td class="num">{_money(act_sav)}</td>
+          <td>{appr_by}</td><td>{str(appr_at)[:16] if appr_at else '-'}</td>
+          <td>{status}</td><td>{action_taken or '-'}</td>
+        </tr>
+        """
+
+    content = f"""
+    <div class="row" style="margin-bottom:16px;align-items:center;">
+      <div class="spacer"><h1>🔐 Confidential Cost Savings Dashboard</h1></div>
+      <span class="badge info">Signed in as <b>{username}</b></span>
+      <a class="btn btn-outline btn-sm" href="/download-savings-excel">Download Savings Excel</a>
+      <a class="btn btn-outline btn-sm" href="/confidential/logout">Sign out</a>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi accent">
+        <div class="icon">💰</div>
+        <div class="label">Total Estimated Savings</div>
+        <div class="value">{_money(total_est)}</div>
+        <div class="sub">From {total_count} approved finding(s)</div>
+      </div>
+      <div class="kpi success">
+        <div class="icon">✅</div>
+        <div class="label">Actual Savings Realized</div>
+        <div class="value">{_money(total_actual)}</div>
+        <div class="sub">Actions marked complete</div>
+      </div>
+      <div class="kpi warning">
+        <div class="icon">⏳</div>
+        <div class="label">Pending Execution</div>
+        <div class="value">{sum(1 for r in rows if r[10]=='Pending Execution')}</div>
+        <div class="sub">Awaiting team action</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="card">
+        <div class="card-head">
+          <h2>📋 Approved Savings Records</h2>
+          <small>Confidential — approved findings tracked for execution and realized savings</small>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr>
+              <th>Finding ID</th><th>Resource</th><th>Category</th><th>Recommended Action</th>
+              <th class="num">Monthly Cost ($)</th><th class="num">Est. Savings ($)</th>
+              <th class="num">Actual Savings ($)</th><th>Approved By</th><th>Approved At</th>
+              <th>Status</th><th>Action Taken</th>
+            </tr></thead>
+            <tbody>{rows_html if rows_html else '<tr><td colspan="11" class="empty">No approved savings records yet.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    """
+    return _render_page("Confidential Dashboard", content, active="confidential")
+
+
+@app.get("/confidential/logout")
+def confidential_logout():
+    resp = RedirectResponse("/confidential/login", status_code=303)
+    resp.delete_cookie("cta_conf_session", path="/")
+    return resp
+
+
+@app.post("/confidential/approve/{finding_id}")
+def confidential_approve_action(request: Request, finding_id: str, action_taken: str = Form(""), actual_savings: str = Form("0")):
+    _require_confidential(request)
+    conn = psycopg2.connect(DATABASE_URL)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT finding_id, resource_id_model, category, recommended_action, current_monthly_cost, est_monthly_savings FROM findings WHERE finding_id = %s",
+            (finding_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            cur.close(); conn.close()
+            raise HTTPException(status_code=404, detail="Finding not found")
+        fid, res, cat, action, cost, est_sav = row
+        act_sav = float(actual_savings) if actual_savings else 0.0
+        cur.execute("""
+            INSERT INTO approved_savings (finding_id, resource_id_model, category, recommended_action,
+                current_monthly_cost, est_monthly_savings, actual_monthly_savings,
+                approved_by, action_taken, status)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'Executed')
+            ON CONFLICT DO NOTHING
+        """, (fid, res, cat, action, cost, est_sav, act_sav, "cost-owner", action_taken or "Approved & executed"))
+        # Mark finding executed
+        cur.execute(
+            "UPDATE findings SET execution_status = 'Executed', approval_status = 'Approved' WHERE finding_id = %s",
+            (finding_id,),
+        )
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    # Update savings excel
+    _update_savings_excel()
+    return RedirectResponse("/confidential/dashboard", status_code=303)
 
 
 if __name__ == "__main__":
