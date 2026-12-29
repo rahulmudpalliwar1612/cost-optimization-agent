@@ -508,3 +508,34 @@ SESSION UPDATE — 2026-12-24 (beautify + mock data x10 + Gmail dual send) — D
 Verified: home 200 (sidebar/kpi/chart/hbar/quick-actions), findings 11 ids
 (9 mock + 2 live), /download-excel 200, /approve 303, /run-agent 303 count=11.
 Server: bgp_2a7d70c57001W5LBloTsFfM8wh (USE_LIVE_AWS=true).
+
+
+================================================================================
+SESSION UPDATE — 2026-12-29 (grafana layout + sidebar + mail + grafana link + run-agent UX) — DONE
+================================================================================
+1. Grafana layout (docs/grafana-dashboard.json + live push):
+   - "Detailed Findings" moved to bottom (y=12, full width).
+   - "Est. Monthly Savings by Category ($)" and "Findings by Category" moved to
+     center row (y=4, 12x8 each). Stat tiles remain top row.
+2. Main page left sidebar (agent/static/style.css + _render_page):
+   - Added icon to every nav/external tile (🏠 📋 ▶️ 📊 ✉️ 📄).
+   - Upgraded to rich clickable tiles: background, border, hover lift/translate,
+     active gradient + shadow. side-foot/topbar-meta already removed.
+   - Headings carry icons (📊📈🔗⚙️📋⚡).
+3. Run Agent UX:
+   - /run-agent page shows a loading overlay on submit ("Running Cost Tracking
+     Agent…" with progress hint) plus a "View live process log ↗" link.
+   - New GET /logs route renders the tail of /tmp/cta-agent.log as a code block.
+4. Grafana link: all Grafana links now point to the specific dashboard URL
+   (http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-overview?from=now-30d&to=now&timezone=browser&refresh=5s)
+   in sidebar, quick actions, and run-agent page.
+5. Mail body professional enhancement (_send_email):
+   - Highlighted executive-summary box, bold key numbers (resource count, monthly
+     savings in green), bold recommended-actions line.
+   - Professional table: dark header, zebra rows, bold green savings, bold TOTAL row
+     with indigo top border, footer sign-off ("Cost Optimization Team | Confidential").
+   - Crisp 6-column table retained.
+
+Verified: / 200, /findings 200, /logs 200, /run-agent 200 (overlay present),
+Grafana link new URL present, sidebar 6 icons present, /download-excel 200.
+Server: bgp_2c155d2d7001RlKIPUI8kkasGz (.venv).

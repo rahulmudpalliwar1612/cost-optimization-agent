@@ -587,55 +587,68 @@ def _send_email(findings: List[dict], summary_text: str) -> None:
     ]
 
     html_rows = ""
-    for f in findings:
+    for i, f in enumerate(findings):
         approve_link = f"{APPROVAL_BASE_URL}/approve/{f['finding_id']}"
+        bg = "#ffffff" if i % 2 == 0 else "#f8fafc"
         html_rows += f"""
-        <tr>
-            <td>{f['finding_id']}</td><td class="mono">{f['resource_id_model']}</td>
-            <td>{f['recommended_action']}</td>
-            <td class="num"><b>${f['est_monthly_savings']:,.2f}</b></td>
-            <td>{_approval_badge(f['approval_status'])}</td>
-            <td class="actions"><a href="{approve_link}" style="color:#2563eb;font-weight:600">Approve</a></td>
+        <tr style="background:{bg};">
+            <td style="padding:9px 8px;border-bottom:1px solid #e2e8f0;">{f['finding_id']}</td>
+            <td style="padding:9px 8px;border-bottom:1px solid #e2e8f0;font-family:Consolas,monospace;font-size:11px;">{f['resource_id_model']}</td>
+            <td style="padding:9px 8px;border-bottom:1px solid #e2e8f0;">{f['recommended_action']}</td>
+            <td style="padding:9px 8px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:bold;color:#047857;">${f['est_monthly_savings']:,.2f}</td>
+            <td style="padding:9px 8px;border-bottom:1px solid #e2e8f0;">{_approval_badge(f['approval_status'])}</td>
+            <td style="padding:9px 8px;border-bottom:1px solid #e2e8f0;"><a href="{approve_link}" style="color:#4f46e5;font-weight:600;text-decoration:none;">Approve</a></td>
         </tr>
         """
 
     total_monthly_str = _money(total_monthly)
     html = f"""
-    <html><body style="font-family: Arial, sans-serif; margin: 20px; color: #1f2937; line-height: 1.5;">
-    <div style="max-width: 700px; margin: 0 auto;">
-        <div style="background: #1f2937; color: #fff; padding: 20px 24px; border-radius: 8px 8px 0 0;">
-            <h2 style="margin: 0; font-size: 18px;">Cost Tracking Agent — Daily Findings</h2>
-            <p style="margin: 4px 0 0 0; font-size: 12px; color: #cbd5e1;">Generated {date.today().isoformat()} &nbsp;|&nbsp; {len(findings)} finding(s)</p>
+    <html><body style="font-family:'Segoe UI',Arial,sans-serif;margin:0;padding:0;background:#f1f5f9;color:#1e293b;line-height:1.6;">
+    <div style="max-width:720px;margin:24px auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 8px 24px rgba(15,23,42,.08);">
+      <div style="background:linear-gradient(135deg,#0f172a 0%,#312e81 100%);color:#fff;padding:24px 28px;">
+        <div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#cbd5e1;margin-bottom:4px;">Cost Tracking Agent</div>
+        <h2 style="margin:0;font-size:20px;font-weight:700;">Daily Cost Optimization Report</h2>
+        <p style="margin:6px 0 0 0;font-size:12px;color:#cbd5e1;">Generated {date.today().isoformat()} &nbsp;|&nbsp; {len(findings)} finding(s) &nbsp;|&nbsp; AWS cost review</p>
+      </div>
+
+      <div style="padding:24px 28px;">
+        <div style="background:#f8fafc;border-left:4px solid #4f46e5;padding:14px 18px;border-radius:8px;margin-bottom:18px;">
+          <p style="margin:0 0 6px 0;font-weight:700;color:#0f172a;">Executive Summary</p>
+          <p style="margin:0;">Cost optimization scan flagged <b>{len(findings)} resource(s)</b> with an estimated
+          monthly savings of <b style="color:#047857;font-size:1.05em;">{_money(total_monthly)}</b>. Flagged resources are
+          idle, unattached, or underutilized.</p>
         </div>
 
-        <div style="border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 8px 8px; padding: 22px 24px; background: #ffffff;">
-            <div style="margin-bottom: 18px;">
-                {summary_html}
-            </div>
+        <p style="margin:10px 0 6px 0;"><strong>Recommended actions:</strong>
+          <span style="color:#334155;">{', '.join(sorted(set(f['recommended_action'] for f in findings)))}.</span></p>
 
-            <div style="margin-top: 22px;">
-                <table style="border-collapse: collapse; width: 100%; font-size: 12px; border: 1px solid #e5e7eb;">
-                    <thead>
-                        <tr style="background: #f3f4f6;">
-                            {''.join(f'<th style="text-align:left;padding:8px 6px;border:1px solid #e5e7eb;font-size:11px;color:#4b5563;">{c}</th>' for c in MAIL_COLUMNS)}
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {html_rows}
-                        <tr style="background: #e5e7eb;">
-                            <td colspan="3"><strong>TOTAL</strong></td>
-                            <td style="border:1px solid #e5e7eb;font-weight:bold;">{total_monthly_str}</td>
-                            <td colspan="2" style="border:1px solid #e5e7eb;"></td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-
-            <p style="font-size: 11px; color: #6b7280; margin-top: 22px;">
-                Cost Tracking Agent — Automated daily report. Findings await your approval via the links above.
-                Full details are in the attached Excel sheet.
-            </p>
+        <div style="margin-top:20px;">
+          <table style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+            <thead>
+              <tr style="background:#1f2937;color:#fff;">
+                {''.join(f'<th style="text-align:left;padding:10px 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;">{c}</th>' for c in MAIL_COLUMNS)}
+              </tr>
+            </thead>
+            <tbody>
+              {html_rows}
+              <tr style="background:#eef2ff;">
+                <td colspan="3" style="padding:10px 8px;border-top:2px solid #4f46e5;"><strong>TOTAL</strong></td>
+                <td style="padding:10px 8px;border-top:2px solid #4f46e5;font-weight:bold;color:#047857;">{total_monthly_str}</td>
+                <td colspan="2" style="padding:10px 8px;border-top:2px solid #4f46e5;"></td>
+              </tr>
+            </tbody>
+          </table>
         </div>
+
+        <p style="font-size:11px;color:#64748b;margin-top:22px;line-height:1.6;">
+          Cost Tracking Agent — Automated daily report. Findings await your approval via the links above.
+          Full details are in the attached Excel sheet.
+        </p>
+      </div>
+
+      <div style="background:#f8fafc;padding:14px 28px;border-top:1px solid #e2e8f0;font-size:11px;color:#94a3b8;text-align:center;">
+        Cost Tracking Agent &nbsp;|&nbsp; Cost Optimization Team &nbsp;|&nbsp; Confidential
+      </div>
     </div>
     </body></html>
     """
@@ -1195,6 +1208,23 @@ def update_remark(finding_id: str, remark: str = Form(""), data_source: str = Fo
     return RedirectResponse("/findings", status_code=303)
 
 
+@app.get("/logs", response_class=HTMLResponse)
+def view_logs():
+    log_path = "/tmp/cta-agent.log"
+    try:
+        with open(log_path) as f:
+            lines = f.readlines()
+        tail = "".join(lines[-80:])
+    except Exception:
+        tail = "(no log file found)"
+    content = f"""
+    <div class="card">
+      <div class="card-head"><h2>📜 Agent Process Log (tail)</h2><a class="btn btn-outline btn-sm" href="/">Back</a></div>
+      <pre style="background:#0f172a;color:#e2e8f0;padding:16px;border-radius:8px;overflow:auto;max-height:70vh;font-size:.8rem;line-height:1.4;">{_esc(tail)}</pre>
+    </div>
+    """
+    return _render_page("Logs", content, active="run")
+
 @app.get("/run-agent", response_class=HTMLResponse)
 def run_agent_page(status: str = None, count: int = 0):
     alerts = ""
@@ -1229,6 +1259,24 @@ def run_agent_page(status: str = None, count: int = 0):
           <a class="btn btn-outline btn-sm" href="http://127.0.0.1:3000/d/cta-final/cost-tracking-agent-e28094-overview?from=now-30d&to=now&timezone=browser&refresh=5s" target="_blank" rel="noopener">Grafana</a>
         </div>
       </div>
+    </div>
+    """
+    content += """
+    <script>
+      (function(){
+        const form = document.querySelector('form[action="/run-agent"]');
+        if (!form) return;
+        form.addEventListener('submit', function(){
+          const ov = document.getElementById('run-overlay');
+          if (ov) ov.style.display = 'flex';
+        });
+      })();
+    </script>
+    <div id="run-overlay" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.65);backdrop-filter:blur(4px);z-index:9999;align-items:center;justify-content:center;flex-direction:column;gap:16px;color:#fff;">
+      <div style="font-size:2rem;">⚙️</div>
+      <div style="font-size:1.1rem;font-weight:700;">Running Cost Tracking Agent…</div>
+      <div style="font-size:.9rem;color:#cbd5e1;">Collecting data, analyzing, updating Excel/Postgres, sending email. This may take 1–2 minutes.</div>
+      <a href="/logs" target="_blank" class="btn btn-outline btn-sm" style="color:#fff;border-color:rgba(255,255,255,.4);">View live process log ↗</a>
     </div>
     """
     return _render_page("Run Agent", content, active="run")
