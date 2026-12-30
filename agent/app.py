@@ -11,8 +11,8 @@ from pathlib import Path
 
 import psycopg2
 import openpyxl
-from openpyxl.styles import Font, Alignment
-from openpyxl.chart import BarChart, Reference
+from openpyxl.styles import Font, Alignment, Side, Border, PatternFill
+from openpyxl.chart import BarChart, Reference, LineChart
 from fastapi import FastAPI, Request, Form, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -822,6 +822,7 @@ def _startup_migrate():
                 created_at TIMESTAMP DEFAULT NOW()
             )
         """)
+        cur.execute("ALTER TABLE approved_savings ADD CONSTRAINT IF NOT EXISTS uq_approved_finding UNIQUE (finding_id)")
         conn.commit()
         cur.close()
         conn.close()
@@ -1515,7 +1516,8 @@ def _update_excel_approval(finding_id: str) -> None:
 
 def _update_savings_excel() -> None:
     """Generate separate cost-savings Excel for top-level cost owners.
-    Tab 1: 'Total Cost Saving' with chart. Monthly tabs: Jan 2026, Feb 2026, ..."""
+    Tab 1: 'Total Cost Saving' monthly summary table + chart with grand total.
+    Monthly tabs: Jan 2026, Feb 2026, ... with per-finding detail."""
     try:
         conn = psycopg2.connect(DATABASE_URL)
         cur = conn.cursor()
@@ -1530,97 +1532,251 @@ def _update_savings_excel() -> None:
     except Exception:
         rows = []
 
-    wb = openpyxl.Workbook()
-
-    # Tab 1: Total Cost Saving with chart
-    ws1 = wb.active
-    ws1.title = "Total Cost Saving"
-    ws1["A1"] = "Total Cost Saving — Executive Summary"
-    ws1["A1"].font = Font(bold=True, size=14, color="1F2937")
-    ws1["A3"] = "Total Estimated Monthly Savings ($)"
-    ws1["B3"] = round(sum(r[5] if r[5] else 0 for r in rows), 2)
-    ws1["A4"] = "Total Actual Savings Realized ($)"
-    ws1["B4"] = round(sum(r[6] if r[6] else 0 for r in rows), 2)
-    ws1["A5"] = "Total Approved Findings"
-    ws1["B5"] = len(rows)
-
-    # Chart data table
-    ws1["A7"] = "Finding ID"
-    ws1["B7"] = "Est. Monthly Savings ($)"
-    ws1["C7"] = "Actual Savings ($)"
-    for i, r in enumerate(rows, start=8):
-        ws1.cell(row=i, column=1, value=r[0])
-        ws1.cell(row=i, column=2, value=r[5])
-        ws1.cell(row=i, column=3, value=r[6])
-    last_row = 7 + len(rows)
-    if rows:
-        chart = BarChart()
-        chart.type = "col"
-        chart.title = "Est. Monthly Savings by Finding"
-        data = Reference(ws1, min_col=2, min_row=7, max_row=last_row)
-        cats = Reference(ws1, min_col=1, min_row=8, max_row=last_row)
-        chart.add_data(data, titles_from_data=True)
-        chart.set_categories(cats)
-        chart.y_axis.title = "Est. Monthly Savings ($)"
-        chart.x_axis.title = "Finding ID"
-        ws1.add_chart(chart, "E3")
-
-    # Monthly tabs (group by approved_at month)
-    from collections import defaultdict
-    monthly = defaultdict(list)
+    from collections import defaultdict, OrderedDict
+    monthly = OrderedDict()
     for r in rows:
         try:
             m = r[8].strftime("%b %Y") if r[8] else "Unknown"
         except Exception:
             m = "Unknown"
-        monthly[m].append(r)
+        monthly.setdefault(m, []).append(r)
 
-    for month, mrows in sorted(monthly.items(), key=lambda x: datetime.strptime(x[0], "%b %Y") if x[0] != "Unknown" else datetime.min):
+    # sort months chronologically
+    def _sort_key(k):
+        if k == "Unknown":
+            return datetime.min
+        try:
+            return datetime.strptime(k, "%b %Y")
+        except Exception:
+            return datetime.min
+    sorted_months = sorted(monthly.keys(), key=_sort_key)
+
+    wb = openpyxl.Workbook()
+
+    # ---------- Tab 1: Total Cost Saving (monthly summary) ----------
+    ws1 = wb.active
+    ws1.title = "Total Cost Saving"
+
+    thin = Side(style="thin", color="D1D5DB")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_fill = PatternFill(start_color="4F46E5", end_color="4F46E5", fill_type="solid")
+    total_fill = PatternFill(start_color="FBBF24", end_color="FBBF24", fill_type="solid")
+    alt_fill = PatternFill(start_color="F3F4F6", end_color="F3F4F6", fill_type="solid")
+
+    ws1["A1"] = "Total Cost Saving — Monthly Summary"
+    ws1["A1"].font = Font(bold=True, size=16, color="1F2937")
+    ws1.merge_cells("A1:D1")
+    ws1["A2"] = "Aggregated savings across all approved findings, grouped by month"
+    ws1["A2"].font = Font(italic=True, size=10, color="6B7280")
+    ws1.merge_cells("A2:D2")
+
+    headers = ["Month", "Est. Savings ($)", "Actual Savings ($)", "Approved Findings"]
+    for ci, h in enumerate(headers, start=1):
+        cell = ws1.cell(row=4, column=ci, value=h)
+        cell.font = Font(bold=True, color="FFFFFF", size=11)
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = border
+    ws1.row_dimensions[4].height = 22
+
+    ridx = 5
+    grand_est = 0.0
+    grand_actual = 0.0
+    grand_count = 0
+    month_labels = []
+    month_est = []
+    for m in sorted_months:
+        mrows = monthly[m]
+        est = round(float(sum(r[5] if r[5] else 0 for r in mrows)), 2)
+        actual = round(float(sum(r[6] if r[6] else 0 for r in mrows)), 2)
+        cnt = len(mrows)
+        grand_est += est
+        grand_actual += actual
+        grand_count += cnt
+        ws1.cell(row=ridx, column=1, value=m)
+        ws1.cell(row=ridx, column=2, value=est)
+        ws1.cell(row=ridx, column=3, value=actual)
+        ws1.cell(row=ridx, column=4, value=cnt)
+        for ci in range(1, 5):
+            c = ws1.cell(row=ridx, column=ci)
+            c.border = border
+            if ci > 1:
+                c.alignment = Alignment(horizontal="right")
+                c.number_format = '#,##0.00'
+        if ridx % 2 == 0:
+            for ci in range(1, 5):
+                ws1.cell(row=ridx, column=ci).fill = alt_fill
+        month_labels.append(m)
+        month_est.append(est)
+        ridx += 1
+
+    # Grand total row (highlighted)
+    ws1.cell(row=ridx, column=1, value="GRAND TOTAL")
+    ws1.cell(row=ridx, column=2, value=round(grand_est, 2))
+    ws1.cell(row=ridx, column=3, value=round(grand_actual, 2))
+    ws1.cell(row=ridx, column=4, value=grand_count)
+    for ci in range(1, 5):
+        c = ws1.cell(row=ridx, column=ci)
+        c.font = Font(bold=True, size=11, color="1F2937")
+        c.fill = total_fill
+        c.border = border
+        if ci > 1:
+            c.alignment = Alignment(horizontal="right")
+            c.number_format = '#,##0.00'
+    grand_row = ridx
+    ridx += 2
+
+    # KPI summary block
+    ws1.cell(row=ridx, column=1, value="Key Metrics").font = Font(bold=True, size=12, color="1F2937")
+    ridx += 1
+    kpis = [
+        ("Total Estimated Monthly Savings ($)", round(grand_est, 2)),
+        ("Total Actual Savings Realized ($)", round(grand_actual, 2)),
+        ("Total Approved Findings", grand_count),
+        ("Months Covered", len(sorted_months)),
+    ]
+    for label, val in kpis:
+        ws1.cell(row=ridx, column=1, value=label)
+        ws1.cell(row=ridx, column=2, value=val)
+        ws1.cell(row=ridx, column=1).font = Font(size=10, color="374151")
+        ws1.cell(row=ridx, column=2).font = Font(bold=True, size=10, color="1F2937")
+        if isinstance(val, float):
+            ws1.cell(row=ridx, column=2).number_format = '#,##0.00'
+        ws1.cell(row=ridx, column=2).alignment = Alignment(horizontal="right")
+        ridx += 1
+
+    # Column widths
+    ws1.column_dimensions["A"].width = 26
+    ws1.column_dimensions["B"].width = 20
+    ws1.column_dimensions["C"].width = 20
+    ws1.column_dimensions["D"].width = 20
+
+    # Chart: monthly saving vs month
+    if month_labels:
+        chart = BarChart()
+        chart.type = "col"
+        chart.title = "Monthly Estimated Savings"
+        chart.y_axis.title = "Savings ($)"
+        chart.x_axis.title = "Month"
+        chart.height = 10
+        chart.width = 20
+        data = Reference(ws1, min_col=2, min_row=4, max_row=4 + len(sorted_months))
+        cats = Reference(ws1, min_col=1, min_row=5, max_row=4 + len(sorted_months))
+        chart.add_data(data, titles_from_data=True)
+        chart.set_categories(cats)
+        ws1.add_chart(chart, f"F4")
+
+        # Line chart overlay for trend
+        line = LineChart()
+        line.title = "Savings Trend"
+        line.y_axis.title = "Savings ($)"
+        line.x_axis.title = "Month"
+        line.height = 10
+        line.width = 20
+        line.add_data(Reference(ws1, min_col=2, min_row=4, max_row=4 + len(sorted_months)), titles_from_data=True)
+        line.set_categories(Reference(ws1, min_col=1, min_row=5, max_row=4 + len(sorted_months)))
+        ws1.add_chart(line, f"F22")
+
+    # ---------- Monthly detail tabs ----------
+    for month in sorted_months:
+        mrows = monthly[month]
         ws = wb.create_sheet(title=month[:31])
         ws["A1"] = f"Cost Savings — {month}"
-        ws["A1"].font = Font(bold=True, size=13, color="1F2937")
+        ws["A1"].font = Font(bold=True, size=14, color="1F2937")
+        ws.merge_cells("A1:H1")
+        ws["A2"] = f"{len(mrows)} approved finding(s) — Est. ${sum(r[5] or 0 for r in mrows):,.2f} / Actual ${sum(r[6] or 0 for r in mrows):,.2f}"
+        ws["A2"].font = Font(italic=True, size=10, color="6B7280")
+        ws.merge_cells("A2:H2")
+
         headers = ["Finding ID", "Resource", "Category", "Recommended Action",
                    "Monthly Cost ($)", "Est. Savings ($)", "Actual Savings ($)", "Status"]
         for ci, h in enumerate(headers, start=1):
-            cell = ws.cell(row=3, column=ci, value=h)
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = openpyxl.styles.PatternFill(start_color="4F46E5", end_color="4F46E5", fill_type="solid")
-        for ri, r in enumerate(mrows, start=4):
+            cell = ws.cell(row=4, column=ci, value=h)
+            cell.font = Font(bold=True, color="FFFFFF", size=10)
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border
+        ws.row_dimensions[4].height = 20
+
+        for ri, r in enumerate(mrows, start=5):
             vals = [r[0], r[1], r[2], r[3], round(r[4] or 0, 2), round(r[5] or 0, 2), round(r[6] or 0, 2), r[9]]
             for ci, v in enumerate(vals, start=1):
-                ws.cell(row=ri, column=ci, value=v)
-        for ci in range(1, len(headers) + 1):
-            ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = 24
+                cell = ws.cell(row=ri, column=ci, value=v)
+                cell.border = border
+                if ci >= 5:
+                    cell.alignment = Alignment(horizontal="right")
+                    cell.number_format = '#,##0.00'
+                if ci == 4:
+                    cell.alignment = Alignment(wrap_text=True)
+            if ri % 2 == 0:
+                for ci in range(1, 9):
+                    ws.cell(row=ri, column=ci).fill = alt_fill
+
+        # month subtotal
+        sub_row = 5 + len(mrows)
+        ws.cell(row=sub_row, column=1, value="MONTH TOTAL").font = Font(bold=True, color="1F2937")
+        ws.cell(row=sub_row, column=5, value=round(sum(r[4] or 0 for r in mrows), 2))
+        ws.cell(row=sub_row, column=6, value=round(sum(r[5] or 0 for r in mrows), 2))
+        ws.cell(row=sub_row, column=7, value=round(sum(r[6] or 0 for r in mrows), 2))
+        for ci in range(1, 9):
+            c = ws.cell(row=sub_row, column=ci)
+            c.font = Font(bold=True, color="1F2937")
+            c.fill = total_fill
+            c.border = border
+            if ci in (5, 6, 7):
+                c.alignment = Alignment(horizontal="right")
+                c.number_format = '#,##0.00'
+
+        widths = [14, 22, 16, 40, 14, 14, 14, 12]
+        for ci, w in enumerate(widths, start=1):
+            ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = w
+
+    if not sorted_months:
+        ws1.cell(row=6, column=1, value="No approved savings yet.").font = Font(italic=True, color="6B7280")
 
     wb.save(str(SAVINGS_EXCEL_PATH))
 
 
 def _require_confidential(request: Request):
+    import base64
+    # Check session cookie first (set by /confidential/login form)
+    token = request.cookies.get("cta_conf_session")
+    if token:
+        try:
+            decoded = base64.b64decode(token).decode("utf-8")
+            username, _, password = decoded.partition(":")
+            if (secrets.compare_digest(username, CONFIDENTIAL_USER) and
+                    secrets.compare_digest(password, CONFIDENTIAL_PASS)):
+                return username
+        except Exception:
+            pass
+
+    # Fall back to HTTP Basic Auth header
     auth = request.headers.get("authorization")
-    if not auth:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
-        )
-    try:
-        scheme, token = auth.split(" ", 1)
-        import base64
-        decoded = base64.b64decode(token).decode("utf-8")
-        username, _, password = decoded.partition(":")
-    except Exception:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid auth header",
-            headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
-        )
-    if not (secrets.compare_digest(username, CONFIDENTIAL_USER) and secrets.compare_digest(password, CONFIDENTIAL_PASS)):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid credentials",
-            headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
-        )
-    return username
+    if auth:
+        try:
+            scheme, token = auth.split(" ", 1)
+            decoded = base64.b64decode(token).decode("utf-8")
+            username, _, password = decoded.partition(":")
+        except Exception:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid auth header",
+                headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
+            )
+        if not (secrets.compare_digest(username, CONFIDENTIAL_USER) and secrets.compare_digest(password, CONFIDENTIAL_PASS)):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid credentials",
+                headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
+            )
+        return username
+
+    raise HTTPException(
+        status_code=401,
+        detail="Authentication required",
+        headers={"WWW-Authenticate": 'Basic realm="Confidential Cost Dashboard"'},
+    )
 
 
 @app.get("/confidential/login", response_class=HTMLResponse)
@@ -1677,23 +1833,109 @@ def confidential_login_post(request: Request, username: str = Form(...), passwor
 
 
 @app.get("/confidential/dashboard", response_class=HTMLResponse)
-def confidential_dashboard(request: Request):
+def confidential_dashboard(request: Request, sort: str = None, order: str = "desc",
+                          page: int = 1, per_page: int = 10, month: str = None):
     username = _require_confidential(request)
+    page = max(1, int(page or 1))
+    per_page = int(per_page) if per_page in (10, 20, 50, 100) else 10
+
+    # Map sort column to SQL column
+    sort_map = {
+        "finding_id": "finding_id",
+        "resource": "resource_id_model",
+        "category": "category",
+        "action": "recommended_action",
+        "cost": "current_monthly_cost",
+        "est": "est_monthly_savings",
+        "actual": "actual_monthly_savings",
+        "approved_by": "approved_by",
+        "approved_at": "approved_at",
+        "status": "status",
+    }
+    sort_col = sort_map.get(sort, "approved_at")
+    order_dir = "DESC" if (order or "desc").lower() == "desc" else "ASC"
+
     conn = psycopg2.connect(DATABASE_URL)
     try:
         cur = conn.cursor()
-        cur.execute("""
-            SELECT finding_id, resource_id_model, category, recommended_action,
-                   current_monthly_cost, est_monthly_savings, actual_monthly_savings,
-                   approved_by, approved_at, action_taken, status
-            FROM approved_savings ORDER BY approved_at DESC
-        """)
-        rows = cur.fetchall()
+        # All approved savings for KPI totals (unfiltered)
         cur.execute("SELECT COALESCE(SUM(est_monthly_savings),0), COALESCE(SUM(actual_monthly_savings),0), COUNT(*) FROM approved_savings")
-        total_est, total_actual, total_count = cur.fetchone()
+        total_est_all, total_actual_all, total_count_all = cur.fetchone()
+        # Monthly aggregation for month buttons and chart
+        cur.execute("""
+            SELECT to_char(date_trunc('month', approved_at), 'Mon YYYY') as month_label,
+                   COUNT(*), COALESCE(SUM(est_monthly_savings),0), COALESCE(SUM(actual_monthly_savings),0)
+            FROM approved_savings
+            WHERE approved_at IS NOT NULL
+            GROUP BY 1 ORDER BY MIN(approved_at)
+        """)
+        monthly_rows = cur.fetchall()
+        monthly_labels = [m[0] for m in monthly_rows]
+        monthly_est = [float(m[2] or 0) for m in monthly_rows]
+        monthly_act = [float(m[3] or 0) for m in monthly_rows]
+        monthly_cnt = [m[1] for m in monthly_rows]
+        grand_est = round(sum(monthly_est), 2)
+        grand_act = round(sum(monthly_act), 2)
+        grand_cnt = sum(monthly_cnt)
+
+        # Filtered rows for the records table
+        where_clause = ""
+        params = [per_page, offset if False else 0]
+        if month:
+            where_clause = "WHERE to_char(date_trunc('month', approved_at), 'Mon YYYY') = %s"
+            params = [month]
+        # Rebuild params for count + data
+        if where_clause:
+            cur.execute(f"SELECT COUNT(*) FROM approved_savings {where_clause}", params)
+            total_count = cur.fetchone()[0]
+            offset = (page - 1) * per_page
+            cur.execute(f"""
+                SELECT finding_id, resource_id_model, category, recommended_action,
+                       current_monthly_cost, est_monthly_savings, actual_monthly_savings,
+                       approved_by, approved_at, action_taken, status
+                FROM approved_savings {where_clause} ORDER BY {sort_col} {order_dir} LIMIT %s OFFSET %s
+            """, params + [per_page, offset])
+        else:
+            cur.execute("SELECT COUNT(*) FROM approved_savings")
+            total_count = cur.fetchone()[0]
+            offset = (page - 1) * per_page
+            cur.execute(f"""
+                SELECT finding_id, resource_id_model, category, recommended_action,
+                       current_monthly_cost, est_monthly_savings, actual_monthly_savings,
+                       approved_by, approved_at, action_taken, status
+                FROM approved_savings ORDER BY {sort_col} {order_dir} LIMIT %s OFFSET %s
+            """, (per_page, offset))
+        rows = cur.fetchall()
+
+        # Chart data (by finding)
+        cur.execute("SELECT finding_id, est_monthly_savings, actual_monthly_savings FROM approved_savings ORDER BY finding_id")
+        chart_rows = cur.fetchall()
+        chart_labels = [r[0] for r in chart_rows]
+        chart_est = [float(r[1] or 0) for r in chart_rows]
+        chart_act = [float(r[2] or 0) for r in chart_rows]
         cur.close()
     finally:
         conn.close()
+
+    total_pages = max(1, (total_count + per_page - 1) // per_page)
+
+    def qs(extra=""):
+        parts = []
+        if sort: parts.append(f"sort={sort}")
+        parts.append(f"order={order}")
+        parts.append(f"page={page}")
+        parts.append(f"per_page={per_page}")
+        if month: parts.append(f"month={urllib.parse.quote(month)}")
+        if extra: parts.append(extra)
+        return "&".join(parts)
+
+    def sort_link(col, label):
+        is_current = sort == col
+        next_order = "asc" if (is_current and order == "desc") else "desc"
+        arrow = " ▼" if (is_current and order == "desc") else (" ▲" if is_current else "")
+        qs_str = f"sort={col}&order={next_order}&page={page}&per_page={per_page}"
+        if month: qs_str += f"&month={urllib.parse.quote(month)}"
+        return f'<a href="/confidential/dashboard?{qs_str}" class="sort-link" style="color:inherit;text-decoration:none;">{label}{arrow}</a>'
 
     rows_html = ""
     for r in rows:
@@ -1708,26 +1950,87 @@ def confidential_dashboard(request: Request):
         </tr>
         """
 
+    # Pagination controls
+    pag_html = ""
+    if total_pages > 1:
+        page_items = []
+        per_page_items = []
+        for p in range(1, total_pages + 1):
+            p_active = "active" if p == page else ""
+            p_qs = f"page={p}&per_page={per_page}&order={order}"
+            if sort: p_qs = f"sort={sort}&{p_qs}"
+            if month: p_qs += f"&month={urllib.parse.quote(month)}"
+            page_items.append(f'<a class="pag-btn {p_active}" href="/confidential/dashboard?{p_qs}">{p}</a>')
+        for pp in (10, 20, 50, 100):
+            pp_active = "active" if per_page == pp else ""
+            pp_qs = f"per_page={pp}&page={page}&order={order}"
+            if sort: pp_qs = f"sort={sort}&{pp_qs}"
+            if month: pp_qs += f"&month={urllib.parse.quote(month)}"
+            per_page_items.append(f'<a class="pag-btn {pp_active}" href="/confidential/dashboard?{pp_qs}">{pp}</a>')
+        pag_html = f"""
+        <div class="row" style="margin-top:14px;justify-content:center;gap:6px;flex-wrap:wrap;">
+          <div class="muted" style="margin-right:10px;">Page <b>{page}</b> of <b>{total_pages}</b> ({total_count} records)</div>
+          <div class="pag-wrap">{''.join(page_items)}</div>
+          <div style="margin-left:10px;">Per page: {' '.join(per_page_items)}</div>
+        </div>
+        """
+
+    # Month filter buttons
+    month_btns = ""
+    for ml in monthly_labels:
+        active_cls = "active" if month == ml else ""
+        m_qs = f"month={urllib.parse.quote(ml)}&order={order}&page={page}&per_page={per_page}"
+        if sort: m_qs = f"sort={sort}&{m_qs}"
+        month_btns += f'<a class="month-btn {active_cls}" href="/confidential/dashboard?{m_qs}">{ml}</a>'
+
+    # Precompute monthly table rows (avoid nested f-strings)
+    total_table_rows = ""
+    for ml, ma in zip(monthly_labels, monthly_act):
+        total_table_rows += f'<tr><td class="mono">{ml}</td><td class="num">{_money(ma)}</td></tr>'
+    if not total_table_rows:
+        total_table_rows = '<tr><td colspan="2" class="empty">No monthly savings data yet.</td></tr>'
+
     content = f"""
-    <div class="row" style="margin-bottom:16px;align-items:center;">
+    <style>
+      @keyframes fadeInUp {{ from {{ opacity:0; transform:translateY(18px); }} to {{ opacity:1; transform:translateY(0); }} }}
+      @keyframes pulseGlow {{ 0%,100% {{ box-shadow:0 0 0 0 rgba(99,102,241,.35); }} 50% {{ box-shadow:0 0 0 8px rgba(99,102,241,0); }} }}
+      .conf-anim {{ animation: fadeInUp .6s ease both; }}
+      .conf-anim-delay1 {{ animation-delay:.12s; }}
+      .conf-anim-delay2 {{ animation-delay:.28s; }}
+      .conf-anim-delay3 {{ animation-delay:.42s; }}
+      .conf-anim-delay4 {{ animation-delay:.55s; }}
+      .kpi.accent {{ animation: pulseGlow 2.4s ease-in-out infinite; }}
+      .table-wrap table.data tbody tr {{ transition: background .2s ease, transform .15s ease; }}
+      .table-wrap table.data tbody tr:hover {{ background: rgba(99,102,241,.08); transform: scale(1.005); }}
+      .month-filter-wrap {{ display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }}
+      .month-btn {{
+        padding:7px 14px; border:1px solid var(--border); border-radius:var(--radius-full);
+        background:#fff; color:var(--text); font-size:.82rem; font-weight:600;
+        cursor:pointer; transition:all .2s; white-space:nowrap;
+      }}
+      .month-btn:hover {{ border-color:var(--primary); color:var(--primary); }}
+      .month-btn.active {{ background:var(--primary); color:#fff; border-color:var(--primary); }}
+      .badge.pill {{ background:#eef2ff; color:#4338ca; border-radius:20px; padding:4px 12px; font-size:.78rem; font-weight:700; }}
+    </style>
+    <div class="row conf-anim" style="margin-bottom:16px;align-items:center;">
       <div class="spacer"><h1>🔐 Confidential Cost Savings Dashboard</h1></div>
       <span class="badge info">Signed in as <b>{username}</b></span>
       <a class="btn btn-outline btn-sm" href="/download-savings-excel">Download Savings Excel</a>
       <a class="btn btn-outline btn-sm" href="/confidential/logout">Sign out</a>
     </div>
 
-    <div class="kpi-grid">
+    <div class="kpi-grid conf-anim conf-anim-delay2">
       <div class="kpi accent">
         <div class="icon">💰</div>
-        <div class="label">Total Estimated Savings</div>
-        <div class="value">{_money(total_est)}</div>
-        <div class="sub">From {total_count} approved finding(s)</div>
+        <div class="label">GRAND TOTAL COST SAVINGS</div>
+        <div class="value">{_money(grand_act)}</div>
+        <div class="sub">Sum of actual monthly savings across all months</div>
       </div>
       <div class="kpi success">
-        <div class="icon">✅</div>
-        <div class="label">Actual Savings Realized</div>
-        <div class="value">{_money(total_actual)}</div>
-        <div class="sub">Actions marked complete</div>
+        <div class="icon">📅</div>
+        <div class="label">Months Covered</div>
+        <div class="value">{len(monthly_labels)}</div>
+        <div class="sub">With approved savings</div>
       </div>
       <div class="kpi warning">
         <div class="icon">⏳</div>
@@ -1737,25 +2040,140 @@ def confidential_dashboard(request: Request):
       </div>
     </div>
 
-    <div class="section">
+    <div class="section conf-anim conf-anim-delay3">
+      <div class="card">
+        <div class="card-head" style="background:linear-gradient(135deg,#4f46e5,#0ea5e9);color:#fff;">
+          <h2 style="margin:0;">📊 TOTAL COST SAVINGS DASHBOARD</h2>
+          <small style="opacity:.9;">Monthly cost savings performance and grand total</small>
+        </div>
+        <div style="padding:18px 20px;">
+          <div class="table-wrap" style="margin-bottom:16px;">
+            <table class="data" style="width:100%;max-width:720px;">
+              <thead><tr>
+                <th>Month</th><th class="num">Monthly Savings ($)</th>
+              </tr></thead>
+              <tbody>
+                {total_table_rows}
+                <tr style="background:#FBBF24;font-weight:700;">
+                  <td>GRAND TOTAL</td><td class="num">{_money(grand_act)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <canvas id="confTotalChart" height="150"></canvas>
+          <div style="margin-top:16px;">
+            <div class="card-head" style="padding:0 0 10px 0;">
+              <h2 style="margin:0;font-size:1.1rem;">📅 Month Filter</h2>
+            </div>
+            <div class="month-filter-wrap">{month_btns if month_btns else '<span class="muted">No months available yet.</span>'}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section conf-anim conf-anim-delay4">
+      <div class="card">
+        <div class="card-head">
+          <h2>📅 Monthly Savings Summary</h2><small>Actual savings by month</small>
+        </div>
+        <div style="padding:16px;">
+          <canvas id="confMonthlyChart" height="150"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="section conf-anim conf-anim-delay4">
       <div class="card">
         <div class="card-head">
           <h2>📋 Approved Savings Records</h2>
-          <small>Confidential — approved findings tracked for execution and realized savings</small>
+          <small>Confidential — click column headers to sort. {total_count} total records.</small>
         </div>
         <div class="table-wrap">
           <table class="data">
             <thead><tr>
-              <th>Finding ID</th><th>Resource</th><th>Category</th><th>Recommended Action</th>
-              <th class="num">Monthly Cost ($)</th><th class="num">Est. Savings ($)</th>
-              <th class="num">Actual Savings ($)</th><th>Approved By</th><th>Approved At</th>
-              <th>Status</th><th>Action Taken</th>
+              <th>{sort_link("finding_id", "Finding ID")}</th>
+              <th>{sort_link("resource", "Resource")}</th>
+              <th>{sort_link("category", "Category")}</th>
+              <th>{sort_link("action", "Recommended Action")}</th>
+              <th class="num">{sort_link("cost", "Monthly Cost ($)")}</th>
+              <th class="num">{sort_link("est", "Est. Savings ($)")}</th>
+              <th class="num">{sort_link("actual", "Actual Savings ($)")}</th>
+              <th>{sort_link("approved_by", "Approved By")}</th>
+              <th>{sort_link("approved_at", "Approved At")}</th>
+              <th>{sort_link("status", "Status")}</th>
+              <th>Action Taken</th>
             </tr></thead>
             <tbody>{rows_html if rows_html else '<tr><td colspan="11" class="empty">No approved savings records yet.</td></tr>'}</tbody>
           </table>
         </div>
+        {pag_html}
       </div>
     </div>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2"></script>
+    <script>
+      (function(){{
+        const ctx = document.getElementById('confTotalChart');
+        if (!ctx) return;
+        const labels = {monthly_labels};
+        const data = {monthly_act};
+        new Chart(ctx, {{
+          type: 'bar',
+          data: {{
+            labels: labels,
+            datasets: [{{
+              label: 'Monthly Savings ($)',
+              data: data,
+              backgroundColor: 'rgba(99,102,241,.85)',
+              borderColor: 'rgba(79,70,229,1)',
+              borderWidth: 1,
+              borderRadius: 4,
+              datalabels: {{ display: true, align: 'end', anchor: 'end', formatter: (v) => '$' + Number(v).toLocaleString(), font: {{ weight: 'bold', size: 11 }} }}
+            }}]
+          }},
+          options: {{
+            responsive: true,
+            plugins: {{
+              legend: {{ position: 'top' }},
+              title: {{ display: true, text: 'Monthly Cost Savings Performance (Sep\'25 - Present)', font: {{ size: 14, weight: 'bold' }} }},
+              datalabels: {{ color: '#111' }}
+            }},
+            scales: {{
+              y: {{ beginAtZero: true, max: 10000, ticks: {{ stepSize: 1000, callback: (v) => '$' + v.toLocaleString() }}, title: {{ display: true, text: 'Monthly Savings ($)' }}, grid: {{ borderDash: [2,4], color: '#e5e7eb' }} }},
+              x: {{ grid: {{ display: false }}, title: {{ display: true, text: 'Month' }} }}
+            }}
+          }}
+        }});
+      }})();
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+    <script>
+      (function(){{
+        const ctx = document.getElementById('confMonthlyChart');
+        if (!ctx) return;
+        const labels = {monthly_labels};
+        const actData = {monthly_act};
+        new Chart(ctx, {{
+          type: 'bar',
+          data: {{
+            labels: labels,
+            datasets: [{{
+              label: 'Actual Savings ($)',
+              data: actData,
+              backgroundColor: 'rgba(16,185,129,.8)',
+              borderColor: 'rgba(5,150,105,1)',
+              borderWidth: 1,
+              borderRadius: 4
+            }}]
+          }},
+          options: {{
+            responsive: true,
+            plugins: {{ legend: {{ position: 'top' }}, title: {{ display: true, text: 'Actual Savings by Month' }} }},
+            scales: {{ y: {{ beginAtZero: true, title: {{ display: true, text: 'Actual Savings ($)' }} }}, x: {{ grid: {{ display: false }} }} }}
+          }}
+        }});
+      }})();
+    </script>
     """
     return _render_page("Confidential Dashboard", content, active="confidential")
 
@@ -1768,7 +2186,7 @@ def confidential_logout():
 
 
 @app.post("/confidential/approve/{finding_id}")
-def confidential_approve_action(request: Request, finding_id: str, action_taken: str = Form(""), actual_savings: str = Form("0")):
+def confidential_approve_action(request: Request, finding_id: str, action_taken: str = Form("")):
     _require_confidential(request)
     conn = psycopg2.connect(DATABASE_URL)
     try:
@@ -1782,13 +2200,18 @@ def confidential_approve_action(request: Request, finding_id: str, action_taken:
             cur.close(); conn.close()
             raise HTTPException(status_code=404, detail="Finding not found")
         fid, res, cat, action, cost, est_sav = row
-        act_sav = float(actual_savings) if actual_savings else 0.0
+        # Actual savings = estimated savings (no manual override)
+        act_sav = float(est_sav or 0.0)
         cur.execute("""
             INSERT INTO approved_savings (finding_id, resource_id_model, category, recommended_action,
                 current_monthly_cost, est_monthly_savings, actual_monthly_savings,
                 approved_by, action_taken, status)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'Executed')
-            ON CONFLICT DO NOTHING
+            ON CONFLICT (finding_id) DO UPDATE SET
+                actual_monthly_savings = EXCLUDED.actual_monthly_savings,
+                action_taken = EXCLUDED.action_taken,
+                status = 'Executed',
+                approved_at = NOW()
         """, (fid, res, cat, action, cost, est_sav, act_sav, "cost-owner", action_taken or "Approved & executed"))
         # Mark finding executed
         cur.execute(
